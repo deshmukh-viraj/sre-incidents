@@ -31,7 +31,7 @@ def _extract_usage(msg) -> tuple[int, int]:
     input_tokens = usage.get("input_tokens", 0)
     output_tokens = usage.get("output_tokens", 0)
 
-    # this avoids double-counting
+    # this avoids double counting
     if input_tokens == 0:
         details = usage.get("input_token_details", {}) or {}
         input_tokens = details.get("input_tokens", 0)
@@ -72,8 +72,8 @@ def _get_llm(temperature: float = 0.1, simple: bool = False):
     primary_model_cc = os.getenv("LLM_MODEL_CC", "deepseek-v4-flash-0731")
 
     models = []
-    # if cc_key:
-    #     models.append(_create_llm(primary_model_cc, temperature, cc_key, base_url, is_groq=False, is_nvidia=True))
+    if cc_key:
+        models.append(_create_llm(primary_model_cc, temperature, cc_key, base_url, is_groq=False, is_nvidia=True))
     if openrouter_key:
         models.append(_create_llm(primary_model, temperature, openrouter_key, openrouter_base, is_groq=False))
     if nvidia_key:
@@ -85,26 +85,3 @@ def _get_llm(temperature: float = 0.1, simple: bool = False):
 
     primary = models[0]
     return primary
-
-
-def structured_invoke(schema, messages, temperature: float = 0.1, simple: bool = False,
-                      llm=None) -> dict:
-    """provider-tolerant structured output: returns {"parsed", "raw", "usage"}.
-    some providers (langchain_nvidia_ai_endpoints) reject include_raw=True, so
-    retry parsed-only and report empty usage."""
-    llm = llm or _get_llm(temperature=temperature, simple=simple)
-    raw = None
-    try:
-        result = llm.with_structured_output(schema, include_raw=True).invoke(messages)
-        if isinstance(result, dict) and "parsed" in result:
-            parsed, raw = result.get("parsed"), result.get("raw")
-        else:
-            parsed = result
-    except NotImplementedError:
-        parsed = llm.with_structured_output(schema, include_raw=False).invoke(messages)
-    usage = {}
-    if raw is not None:
-        usage = (getattr(raw, "usage_metadata", None)
-                 or (getattr(raw, "response_metadata", {}) or {}).get("token_usage")
-                 or {})
-    return {"parsed": parsed, "raw": raw, "usage": usage}
