@@ -12,16 +12,14 @@ repo has always used, so callers and tests keep working.
 
 import os
 from typing import Any, Dict, Optional
-
 from dotenv import load_dotenv
 
 load_dotenv()
-
 os.environ.setdefault("SRE_ENVIRONMENT", os.getenv("SRE_ENVIRONMENT", "fintech_sim"))
 
 from src.tools.backends.registry import get_backend 
 
-_PROMETHEUS_URL = None  # resolved lazily from the active pack
+_PROMETHEUS_URL = None
 
 
 def prometheus_url() -> str:
@@ -49,6 +47,87 @@ def _series_query(promql: str, cap: int = 8) -> Optional[list]:
     if labeled is None:
         return None
     return labeled(promql, cap=cap)
+
+def _rpc_signal_queries(service: str, window: str) -> Dict[str, str]:
+    """build RPC metric queries for services exposing gRPC telemetry"""
+    sel = f'{{service_name="{service}"}}'
+
+    return {
+        "p99_latency_s": (
+            f"histogram_quantile(0.99, " 
+            f"sum(rate(rpc_server_call_duration_seconds_bucket{sel}[{window}])) by (le))"
+        ),
+        "p50_latency_s": (
+            f"histogram_quantile(0.50, "
+            f"sum(rate(rpc_server_call_duration_seconds_bucket{sel}[{window}])) by (le))"
+        ),
+        "error_rate": (
+            f'sum(rate(rpc_server_call_duration_seconds_count{{service_name="{service}",'
+            f'rpc_response_status_code!~"OK|STATUS_CODE_UNSET"}}[{window}])) / '
+            f"sum(rate(rpc_server_call_duration_seconds_count{sel}[{window}]))"
+            ),
+        "rps": f"sum(rate(rpc_server_call_duration_seconds_count{sel}[5m]))",
+    }
+
+def build_preflight_queries(service: str, window: str = "5m"):
+    """
+    discover the service's live metric family and build bounded prefloght queries 
+    using the active Prometheus backend.
+    """
+    backend = get_backend("metrics")
+    if backend is None or not service:
+        return [], {"sttus": "backend is unavailable"}
+
+    try:
+        discovery = backend.discover_service(service=service, max_metrics=200)
+    except Exception as e:
+        return [], {"status": "discovery failed", "error": str(e)}
+    
+    if discovery.get("status") != "discovered":
+        return [], {"status": discovery.get("status", "discovery_failed")}
+    
+    names = set(discovery.get("metric_names", []))
+
+    #RPC family, require both histogram and count metrics
+    rpc_metrics = {
+        "rpc_server_call_duration_seconds_bucket",
+        "rpc_server_call_duration_seconds_count"
+    }
+    matchers = discovery.get("service_matchers", [])
+    has_service_name = any(item.get("label")=="service_name" and item.get("value") == service for item in matchers)
+    
+    if rpc_metrics.issubset(names) and has_service_name:
+        rpc = _rpc_signal_queries(service, window)
+
+        return [
+            ("error_rate", rpc["error_rate"]),
+            ("p99_latency_s", rpc["p99_latency_s"])
+        ], {
+            "status": "selected", 
+            "family": "rpc",
+        }
+
+    otel_http = {
+        "http_server_request_duration_seconds_bucket",
+        "http_server_request_duration_seconds_count",
+    }
+
+    if otel_http.issubset(names):
+        try: 
+            queries = [
+                ("error_rate", backend.template("error_rate", service=service, window=window)),
+                ("p99_latency_s", backend.template("p99_latency", service=service, window=window)),
+                ("throttle_error_rate", backend.template("throttle_error_rate", service=service, window=window))
+            ]
+            return queries, {"status": "selected", "family": "rpc"}
+        
+        except KeyError as e:
+            return [], {"status": "template_unavailable", "error": str(e)}
+    
+    return [], {
+        "status": "unsupported_metric_family", 
+        "discovered_metrics": sorted(names)
+    }
 
 
 def collect_incident_signals(service: str, window: str = "5m") -> Dict[str, Any]:
@@ -81,6 +160,22 @@ def collect_incident_signals(service: str, window: str = "5m") -> Dict[str, Any]
         "db_pool_utilization": q("db_pool_utilization"),
         "service_memory_mb": round(val / 1_000_000, 1) if (val := q("service_memory_bytes")) else None,
     }
+
+    # gRPC-only services (otel-demo Go backends) export rpc_server_* and no
+    # http_server_* series; without this fallback p99/error_rate are always None.
+    if signals["p99_latency_s"] is None:
+        sel = f'{{service_name="{service}"}}'
+        rpc_queries = _rpc_signal_queries(service, window)
+
+        fallback_used = False
+        for key, expr in rpc_queries.items():
+            if signals.get(key) is None:
+                fallback = _instant_query(expr)
+                if fallback is not None:
+                    signals[key] = fallback
+                    fallback_used = True
+        if fallback_used:
+            signals["rpc_fallback"] = True
 
     #gateway special case + payment metric names from the config pack
     from src.config.loader import config_pack
