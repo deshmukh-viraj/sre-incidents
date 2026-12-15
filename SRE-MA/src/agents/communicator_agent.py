@@ -2,12 +2,12 @@
 agents/communicator_agent.py
 ------------
 communicator agent: generates three stakeholder-appropriate messages in parallel
-with the diagnoser — does NOT wait for root cause.
+with the diagnoser (does NOT wait for root cause).
 
 outputs:
-    status_page_update —     customer-facing, no internal details
-    war_room_summary — internal slack, full technical context
-    escalation_message — pagerduty escalation (SEV1/SEV2 only)
+    status_page_update: customer-facing, no internal details
+    war_room_summary:   internal slack, full technical context
+    escalation_message: pagerduty escalation (SEV1/SEV2 only)
 
 writes to state:
     status_page_update, war_room_summary, escalation_message,
@@ -20,7 +20,7 @@ import os
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage
 from src.graph.state import AgentState
-from src.agents.utils import _get_llm, calculate_cost, structured_invoke
+from src.agents.utils import _get_llm, calculate_cost
 from src.agents.schemas import CommunicatorOutput
 
 load_dotenv()
@@ -48,7 +48,6 @@ def _facts_block(state: AgentState) -> str:
 
 
 #node: communicator
-
 def communicator_node(state: AgentState) -> dict:
     """
     write updates for the status page, slack, and pagerduty all at once.
@@ -74,7 +73,7 @@ def communicator_node(state: AgentState) -> dict:
             started_str = str(alert_started_raw)
     else:
         started_str = "unknown"
-    current_time_str = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
+    current_time_str = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     #observed metrics grounding to prevent hallucinated recovery claims
     p99_val = state.get("final_p99_latency_s") or state.get("raw_signals", {}).get("p99_latency_s")
@@ -93,7 +92,7 @@ def communicator_node(state: AgentState) -> dict:
     facts_section = f"""
 - Execution facts (authoritative, from the agent ledger):\n{facts}
 """ if facts else ""
-    facts_guideline = ("- Execution facts: when present, the war_room_summary MUST include "
+    facts_guideline = ("Execution facts: when present, the war_room_summary MUST include "
                        "them verbatim in a 'Final report' section. Do not invent or contradict them.\n") if facts else ""
 
     prompt = f"""Generate 3 incident communications. Return ONLY JSON.
@@ -124,11 +123,17 @@ Guidelines:
 {facts_guideline}"""
 
     try:
-        result = _get_llm(temperature=0.1, simple=True).with_structured_output(
-            CommunicatorOutput, include_raw=True).invoke([HumanMessage(content=prompt)])
-        resp, raw_msg = result["parsed"], result["raw"]
-
-        usage = raw_msg.usage_metadata or raw_msg.response_metadata.get("token_usage", {})
+        llm = _get_llm(temperature=0.1, simple=True)
+        result = llm.with_structured_output(CommunicatorOutput, include_raw=True).invoke([HumanMessage(content=prompt)])
+        if isinstance(result, dict) and "parsed" in result:
+            resp = result["parsed"]
+            raw = result.get("raw")
+            usage = (getattr(raw, "usage_metadata", None)
+                     or (getattr(raw, "response_metadata", {}) or {}).get("token_usage")
+                     or {}) if raw is not None else {}
+        else:
+            resp = result
+            usage = {}
         input_tokens = usage.get("input_tokens", 0) or 0
         output_tokens = usage.get("output_tokens", 0) or 0
         cost = calculate_cost(input_tokens, output_tokens)
@@ -146,7 +151,7 @@ Guidelines:
 
     except Exception as e:
         print(f"[communicator] ERROR: {e}")
-        fallback = f"[{severity}] {alert} — {summary}"
+        fallback = f"[{severity}] {alert}: {summary}"
         if facts:
             fallback += f"\nFinal report:\n{facts}"
         return {
