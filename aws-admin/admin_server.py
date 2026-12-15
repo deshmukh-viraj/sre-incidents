@@ -77,6 +77,37 @@ def set_flag(flag: str, variant: str) -> Dict[str, Any]:
         return {"success": False, "error": f"unparseable remote response: {out[:200]}"}
 
 
+_READ_FLAGS = r"""
+import json, sys
+path = sys.argv[1]
+try:
+    d = json.load(open(path))
+except Exception as e:
+    print(json.dumps({"success": False, "error": f"unreadable flag file: {e}"})); raise SystemExit
+flags = {
+    name: {"variant": f.get("defaultVariant"), "description": f.get("description", "")}
+    for name, f in (d.get("flags") or {}).items()
+}
+print(json.dumps({"success": True, "flags": flags}))
+"""
+
+
+def get_flags() -> Dict[str, Any]:
+    """reads the current feature-flag defaults from the remote instance"""
+    try:
+        proc = run_ssh(["python3", "-", FLAGS_PATH], input_text=_READ_FLAGS, timeout=30)
+    except Exception as e:
+        return {"success": False, "error": f"ssh to {SSH_TARGET} failed: {e}"}
+
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0:
+        return {"success": False, "error": f"remote read failed rc={proc.returncode}: {(proc.stderr or out)[:200]}"}
+    try:
+        return json.loads(out.splitlines()[-1])
+    except Exception:
+        return {"success": False, "error": f"unparseable remote response: {out[:200]}"}
+
+
 def restart_service(service: str) -> Dict[str, Any]:
     """restarts a container service on the remote instance if it is in the allowlist."""
     if service not in RESTARTABLE:
@@ -119,9 +150,12 @@ class Handler(BaseHTTPRequestHandler):
             return {}, f"Invalid JSON body: {e}"
 
     def do_GET(self):
+        if self.path == "/flags":
+            self._send_json(get_flags())
+            return
         self._send_json({
             "service": "aws-admin-bridge",
-            "endpoints": ["POST /set-flag {flag, variant}", "POST /restart-service {service}"],
+            "endpoints": ["GET /flags", "POST /set-flag {flag, variant}", "POST /restart-service {service}"],
         })
 
     def do_POST(self):
