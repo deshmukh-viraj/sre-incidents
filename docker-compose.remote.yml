@@ -22,7 +22,7 @@ services:
     command: >
       sh -c "apk add --no-cache openssh-client python3;
       (ADMIN_PORT=${AWS_ADMIN_PORT} VM_IP=${VM_IP} SSH_TARGET=ubuntu@${VM_IP} SSH_KEY=/key/aws-sandbox.pem python3 /admin/admin_server.py) &
-      OP=$$(python3 /admin/discover_opensearch_port.py 2>/dev/null || echo 32775);
+      OP=$$(SSH_TARGET=ubuntu@${VM_IP} SSH_KEY=/key/aws-sandbox.pem python3 /admin/discover_opensearch_port.py 2>/dev/null || echo 32775);
       echo \"[aws-tunnel] opensearch host-published port: $$OP\";
       GF=32787;
       echo \"[aws-tunnel] grafana host-published port: $$GF (hardcoded; bump after AWS stack restart)\";
@@ -49,7 +49,8 @@ services:
 
   agent:
     environment:
-      - PROMETHEUS_URL=http://prom-tunnel:9090
+      - PROMETHEUS_URL=http://prom-tunnel:9091
+      - SRE_ENVIRONMENT=sandbox_compose
       - DRY_RUN=0
       # logs backend for log_tool/query_service_logs/query_traces: the active
       # target is the AWS otel-demo -> opensearch via the tunnel. Set
