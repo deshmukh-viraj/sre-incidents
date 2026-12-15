@@ -9,6 +9,7 @@ the investigation either reaches a proposed fix or escalates to a human engineer
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.prebuilt import create_react_agent
 
+import json
 import re
 from src.agents.utils import _get_llm, calculate_cost, _accumulate_usage
 from src.tools.agent_tool import (
@@ -73,9 +74,8 @@ INVESTIGATOR_PROMPT = (
     "Never treat EMPTY or an error as proof that the service is healthy; try another angle when evidence is thin.\n\n"
 
     "5. Feature flags and logs:\n"
-    "- Feature flags: if the alert or signals involve feature flags, get the per-flag and per-variant breakdown first via query_prometheus_series:\n"
-    "  sum by (feature_flag_key, feature_flag_result_variant) (increase(feature_flag_evaluation_success_total{{service_name=\"<svc>\"}}[10m]))\n"
-    "  A spike on a non-default variant is the fault, not healthy traffic. Pin it with explicit matchers (feature_flag_key=..., feature_flag_result_variant=...) and propose set_feature_flag back to the healthy variant. Do not judge flags from aggregate success rates alone.\n"
+    "- Feature flags: call get_feature_flags with the affected service first. A failure flag for that service sitting on a non-off variant is the likely injected fault; propose set_feature_flag back to the healthy (off) variant instead of a restart.\n"
+    "- If the flags backend is unavailable and the service exports feature_flag_evaluation_* metrics, use execute_prometheus_plan with metric=feature_flag_evaluation_success_total, operation=rate, group_by=[feature_flag_key, feature_flag_result_variant], window=10m. A spike on a non-default variant is the fault, not healthy traffic.\n"
     "- Logs (logs_ok is {logs_ok}):\n"
     "  If logs_ok is False, do not call query_service_logs; note that logs are unavailable.\n"
     "  If logs_ok is True, call query_service_logs early to catch error signatures.\n\n"
@@ -142,22 +142,26 @@ def _breaches(state) -> list:
 
 _harness = None
 
+HARNESS_TOOLS = INVESTIGATION_TOOLS + [propose_remediation, escalate_with_reason]
+
 
 def get_harness():
     """initializes the react agent with both investigation and conclusion tools."""
     global _harness
     if _harness is None:
         llm = _get_llm(temperature=0.2)
-        llm = llm.bind_tools(ALL_TOOLS, parallel_tool_calls=True)
+        llm = llm.bind_tools(HARNESS_TOOLS, parallel_tool_calls=True)
         _harness = create_react_agent(
             model=llm,
-            tools=INVESTIGATION_TOOLS,
+            tools=HARNESS_TOOLS,
         )
     return _harness
 
 def _cache_key(tool_name: str, args: dict) -> str:
-    """creates a unique cache key for a tool call and its arguments."""
-    return f"{tool_name}: {hash(frozenset(args.items()))}"
+    """creates a unique cache key for a tool call and its arguments.
+    args may contain lists/dicts (e.g. metric name lists), so hash a stable
+    JSON encoding instead of the raw frozenset."""
+    return f"{tool_name}: {hash(json.dumps(args, sort_keys=True, default=str))}"
 
 
 def _terminal_call_ids(msgs) -> set:
@@ -234,7 +238,7 @@ def deep_investigation_node(state) -> dict:
     print(f"[deep_investigation] Alert: {state.get('alert_name')} | Severity: {state.get('severity')}")
     print(f"[deep_investigation] Services: {state.get('affected_services')}")
 
-    # reset tool query cache for fresh incidents or post-fix re-evaluations; keep cache on verifier reroutes
+    # reset tool query cache for fresh incidents or postfix reevaluations keep cache on verifier reroutes
     if not state.get("verifier_reroutes") or state.get("reattack_hint"):
         reset_investigation_cache()
     tool_call_cache = {}
@@ -296,21 +300,21 @@ def deep_investigation_node(state) -> dict:
     if state.get("reattack_hint"):
         reattack_hint = f"\nPOST-ACTION RETRY: {state['reattack_hint']}\n"
 
-    # include detected metric jump/drop times so the agent's timeline stays accurate
+    # include detected metric jump/drop times so the agents timeline stays accurate
     cs = raw.get("changepoints") or []
     change_hint = ""
-    if cps:
+    if cs:
         lines = "\n".join(
             f"  {c['signal']}: level shift {c['direction']} {c['sigma']}sigma at "
             f"{c['onset_iso']} ({c['minutes_ago']}m ago, {c['before']} -> {c['after']})"
-            for c in cps
+            for c in cs
         )
         change_hint = (
             "\nCHANGE-POINT EVIDENCE (deterministic onset detection; your root-cause "
             f"story must be consistent with these times):\n{lines}\n"
         )
 
-    # include similar past incidents as reference hints (must be verified against live data)
+    # include similar past incidents as reference hints
     mem_hint = ""
     try:
         from src.learning.distill import retrieve_similar
@@ -347,7 +351,7 @@ def deep_investigation_node(state) -> dict:
 
     msgs = result["messages"]
 
-    #track unique vs. duplicate tool queries to detect loops
+    #track unique vs duplicate tool queries to detect loops
     tool_call_in_response = [tc for m in msgs for tc in (getattr(m, "tool_calls", None) or [])]
     fresh_calls = []
     for tc in tool_call_in_response:
@@ -362,12 +366,12 @@ def deep_investigation_node(state) -> dict:
     if stagnant:
         print(f"[deep_investigation] STAGNATION: all {len(tool_call_in_response)} tool calls were duplicates")
 
-    #if the agent didn't call propose or escalate, prompt it once more to conclude
+    #if the agent didnt call propose or escalate, prompt it once more to conclude
     terminal = next((tc for m in msgs for tc in (getattr(m, "tool_calls", None) or []) if tc['name'] in ("propose_remediation", "escalate_with_reason")), None)
     if terminal is None:
         try:
             fin_llm = _get_llm(temperature=0.0).bind_tools([propose_remediation, escalate_with_reason], tool_choice="required")
-            # final nudge prompting for an immediate conclusion
+            
             fin_ctx = (
                 f"ROUNDS REMAINING: 0 (limit reached)\n"
                 f"Investigation limit reached. You MUST call propose_remediation or escalate_with_reason now.\n"
@@ -410,7 +414,7 @@ def deep_investigation_node(state) -> dict:
     input_tokens, output_tokens = _accumulate_usage(msgs)
     cost = calculate_cost(input_tokens, output_tokens, model_name)
 
-    base_return = {        # clear one-time retry hints so they don't leak into subsequent runs
+    base_return = {        # clear one-time retry hints so they dont leak into subsequent runs
         "reattack_hint": None,
         "investigation_scratchpad": [
             f"{m.type}: {str(m.content)[:200]}" for m in msgs
@@ -425,10 +429,10 @@ def deep_investigation_node(state) -> dict:
     }
 
     # policy for unresolved novel alerts:
-    # - if all metrics are healthy, close as a false positive (no human paged).
+    # - if all metrics are healthy, close as a false positive
     # - if metrics show an anomaly but no fix was found, run safe diagnostics first for sev2/sev3
     # - for sev1, escalate directly to the on-call engineer.
-    # false-positive closes are handled in-memory; upgrade path is an explicit alertmanager silence
+    # false-positive closes are handled in memory upgrade path is an explicit alertmanager silence
     if proposal is None and not text_escalated:
         service = primary_service
         found = _breaches(state)
