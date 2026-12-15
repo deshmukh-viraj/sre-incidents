@@ -29,7 +29,7 @@ from src.graph.state import AgentState
 from src.graph.routing import deterministic_diagnosis, DIAGNOSIS_CONFIDENCE
 from src.tools.kg_tool import query_knowledge_graph
 from src.tools.sre_tool import lookup_runbook
-from src.agents.utils import _get_llm, calculate_cost, structured_invoke
+from src.agents.utils import _get_llm, calculate_cost
 from src.agents.schemas import DiagnoserOutput, HypothesisReport
 
 load_dotenv()
@@ -246,11 +246,18 @@ Diagnose this incident. Return JSON ONLY.
 """
 
     try:
-        sr = structured_invoke(
-            DiagnoserOutput,
-            [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)],
-            llm=llm)
-        resp = sr["parsed"]
+        result = llm.with_structured_output(DiagnoserOutput, include_raw=True).invoke(
+            [SystemMessage(content=system_prompt), HumanMessage(content=human_prompt)]
+        )
+        if isinstance(result, dict) and "parsed" in result:
+            resp = result["parsed"]
+            raw_msg = result.get("raw")
+            usage = (getattr(raw_msg, "usage_metadata", None)
+                     or (getattr(raw_msg, "response_metadata", {}) or {}).get("token_usage")
+                     or {}) if raw_msg is not None else {}
+        else:
+            resp = result
+            usage = {}
 
         hypotheses = [h.model_dump() for h in resp.hypotheses]
         if _typed_diagnosis_enabled():
@@ -274,9 +281,8 @@ Diagnose this incident. Return JSON ONLY.
         blast_analysis = resp.blast_analysis
 
         # token tracking using usage_metadata from response
-        usage = sr["usage"] or {}
-        input_tokens = usage.get("input_tokens", 0)
-        output_tokens = usage.get("output_tokens", 0)
+        input_tokens = usage.get("input_tokens", 0) or 0
+        output_tokens = usage.get("output_tokens", 0) or 0
         cost = calculate_cost(input_tokens, output_tokens)
         max_conf = max((h.get("confidence", 0) for h in hypotheses), default=0)
 
