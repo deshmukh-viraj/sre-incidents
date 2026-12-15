@@ -29,7 +29,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from src.graph.state import AgentState
 from src.agents.schemas import VerificationChallenge
-from src.agents.utils import _get_llm, calculate_cost, structured_invoke
+from src.agents.utils import _get_llm, calculate_cost
 from src.tools import dispatcher
 from src.tools.agent_tool import METRIC_CATALOG, validate_expr
 
@@ -93,9 +93,11 @@ def _evidence_of(state: AgentState) -> str:
 
 
 def _invoke_structured(llm, schema, messages):
-    """structured output via the provider-tolerant helper; returns (parsed, raw)."""
-    sr = structured_invoke(schema, messages, llm=llm)
-    return sr["parsed"], sr["raw"]
+    """invoke llm.with_structured_output"""
+    result = llm.with_structured_output(schema, include_raw=True).invoke(messages)
+    if isinstance(result, dict) and "parsed" in result:
+        return result.get("parsed"), result.get("raw")
+    return result, None
 
 
 @observe(name="verifier")
@@ -143,7 +145,7 @@ def verifier_node(state: AgentState) -> dict:
             if not valid:
                 invocations.append({"tool": "query_prometheus_metric", "args": {"expr": expr},
                                     "result": f"SKIP: {why}",
-                                    "ts": datetime.datetime.utcnow().isoformat(),
+                                    "ts": datetime.datetime.now(datetime.UTC).isoformat(),
                                     "worker": "verifier"})
                 results.append(f"{expr} -> SKIP: {why}")
                 continue
@@ -152,7 +154,7 @@ def verifier_node(state: AgentState) -> dict:
             out = dispatcher.run_tool("query_prometheus_metric", {"expr": expr})
             executed += 1
             invocations.append({"tool": "query_prometheus_metric", "args": {"expr": expr},
-                                "result": str(out)[:120], "ts": datetime.datetime.utcnow().isoformat(),
+                                "result": str(out)[:120], "ts": datetime.datetime.now(datetime.UTC).isoformat(),
                                 "worker": "verifier"})
             results.append(f"{expr} -> {out}")
             # only a real measured number grounds the check: None, "no data" and
@@ -185,7 +187,7 @@ def verifier_node(state: AgentState) -> dict:
             "verifier_result": {"claim": claim, "disproof_queries": [],
                                 "verdict": "unverifiable", "confidence": 0.0,
                                 "reason": f"verifier failed: {e} (fail-open)"},
-            "message_ledger": [{"timestamp": datetime.datetime.utcnow().isoformat(),
+            "message_ledger": [{"timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
                                 "from_worker": "verifier", "kind": "note",
                                 "content": f"verifier fail-open: {e}"}],
             "budget": {"spent_iterations": 1},
@@ -207,7 +209,7 @@ def verifier_node(state: AgentState) -> dict:
     # this reroute, so a bare counter comparison would dead-lock the second pass
     res["reroute"] = route_back
 
-    ledger.append({"timestamp": datetime.datetime.utcnow().isoformat(),
+    ledger.append({"timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
                    "from_worker": "verifier", "kind": "note",
                    "content": f"claim={str(claim)[:80]!r} verdict={res['verdict']} "
                               f"grounded={grounded} reroute={route_back}"})
