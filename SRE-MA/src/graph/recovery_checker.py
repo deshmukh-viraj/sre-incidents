@@ -39,7 +39,7 @@ def check_recovery(
         "error_rate": err,
         "signal": verification.signal,
         "healthy_run_len": verification.healthy_run_len,
-        "checked_at": datetime.datetime.utcnow().isoformat(),
+        "checked_at": datetime.datetime.now(datetime.UTC).isoformat(),
         "pre_p99_latency_s": pre_metrics.get("p99_latency_s"),
         "pre_error_rate": pre_metrics.get("error_rate"),
         "lead_from_action_s": None,
