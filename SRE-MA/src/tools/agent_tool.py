@@ -10,6 +10,7 @@ import json
 import os
 import re
 import threading
+import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.tools import tool
@@ -167,7 +168,7 @@ def discover_prometheus_telemetry(service: str, service_label: str = "", service
         backend = get_backend("metrics")
         if backend is None:
             return json.dumps({"status": "backend_unavailable", "reason": "Metrics backend is disabled"})
-        result = backend.discover_metrics(
+        result = backend.discover_service(
             service=service, service_label=service_label, service_value=service_value,
             max_metrics=max(1, min(int(max_metrics), 120))
         )
@@ -209,18 +210,28 @@ def execute_prometheus_plan(
         if not matchers:
             return json.dumps({"status": "PLAN_REJECTED", "reason": "No verified service matcher was discovered."})
 
+        # Matchers are alternative service identifiers (job/service/service_name),
+        # not conjunctive filters; ANDing them matches no series.
         primary = matchers[0]
         s_lbl, s_val = primary.get("label"), primary.get("value")
         if not s_lbl or not s_val:
             return json.dumps({"status": "PLAN_REJECTED", "reason": "Discovered service matcher is incomplete."})
 
-        effective_filters = {item["label"]: item["value"] for item in matchers[1:] if item.get("label") and item.get("value")}
-        effective_filters.update(filters or {})
+        effective_filters = dict(filters or {})
 
         meta = discovery.get("metric_metadata", {}).get(metric, {})
         if isinstance(meta, list):
             meta = meta[0] if meta else {}
         metric_type = str(meta.get("type", "unknown")).lower()
+
+        # ponytail: OTLP-exported metrics often have no Prometheus metadata, so
+        # fall back to the naming convention. Ceiling: unconventional metric
+        # names stay unknown; upgrade path is metadata always being present.
+        if metric_type == "unknown":
+            if metric.endswith("_bucket"):
+                metric_type = "histogram"
+            elif metric.endswith(("_count", "_total")):
+                metric_type = "counter"
 
         if operation in {"rate", "increase", "sum_rate", "avg_rate"}:
             if metric_type != "counter" and not (metric_type == "histogram" and metric.endswith("_bucket")):
@@ -353,6 +364,31 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
 
 
 @tool
+def get_feature_flags(service: str = "") -> str:
+    """Return current feature-flag variants, narrowed to flags matching the service."""
+    admin_url = os.getenv("AWS_ADMIN_URL", "http://aws-tunnel:8085").rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{admin_url}/flags", timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        return f"signal unavailable: feature-flag backend unreachable ({e})"
+    if not body.get("success"):
+        return f"signal unavailable: {body.get('error', 'feature-flag backend error')}"
+
+    flags = body.get("flags") or {}
+    svc = re.sub(r"[^a-z0-9]", "", (service or "").lower())
+    matched = {k: v for k, v in flags.items() if svc and svc in re.sub(r"[^a-z0-9]", "", k.lower())}
+    selected = matched or flags
+    variants = {k: (v.get("variant") if isinstance(v, dict) else v) for k, v in selected.items()}
+    return json.dumps({
+        "service": service or None,
+        "matched_by_service": bool(matched),
+        "flags": variants,
+        "non_off": {k: v for k, v in variants.items() if v not in (None, "off", "false", "disabled")},
+    }, indent=2)
+
+
+@tool
 def get_recent_changes(service: str = "") -> str:
     """Return WHAT CHANGED recently around a service."""
     svc = (service or "").strip()
@@ -473,6 +509,7 @@ READ_TOOLS = [
     query_prometheus_series,
     query_service_logs,
     query_traces,
+    get_feature_flags,
     get_recent_changes,
     query_topology,
     list_metrics,
