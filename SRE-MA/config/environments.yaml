@@ -34,7 +34,7 @@ fintech_sim:
   traces:
     enabled: false        # sim stack ships no tracing backend
 
-sandbox:
+sandbox: &sandbox
   # otel demo stack on EC2, reached through the SSH tunnels from the runbook:
   service_catalog:
     frontend: stateless_app
@@ -76,3 +76,23 @@ sandbox:
     url: http://localhost:16686/jaeger/ui
     timeout_s: 10.0
     max_rows: 20
+
+# compose-run agent: same AWS otel-demo catalog as `sandbox`, but the tunnel
+# services are addressed by their docker network names. host-run sessions keep
+# using `sandbox` with localhost forwards.
+sandbox_compose:
+  <<: *sandbox
+  metrics:
+    adapter: prometheus
+    url: http://prom-tunnel:9091
+    timeout_s: 10.0
+    max_rows: 100
+  logs:
+    adapter: opensearch
+    url: http://aws-tunnel:9200
+    index_pattern: otel-logs-*
+    timeout_s: 15.0
+    max_rows: 50
+  traces:
+    adapter: jaeger
+    enabled: false
