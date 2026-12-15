@@ -159,7 +159,7 @@ def escalate_node(state: AgentState) -> dict:
     return {
         "resolution_status": ResolutionStatus.ESCALATED.value,
         "escalation_message": message,
-        "resolved_at": datetime.datetime.utcnow().isoformat(),
+        "resolved_at": datetime.datetime.now(datetime.UTC).isoformat(),
         **_handoff_package(state, message, reason),
     }
 
@@ -173,7 +173,7 @@ def _handoff_package(state: AgentState, message: str, reason: str) -> dict:
     if not cause or state.get("handoff_to_human") or int(state.get("handoff_count", 0) or 0):
         return {}
     pkg = HandoffMessage(
-        timestamp=datetime.datetime.utcnow().isoformat(),
+        timestamp=datetime.datetime.now(datetime.UTC).isoformat(),
         from_worker="escalate", to_worker=None, kind="handoff",
         content=message, options=list(HANDOFF_OPTIONS),
     ).model_dump()
