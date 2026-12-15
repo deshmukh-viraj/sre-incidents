@@ -15,12 +15,12 @@ from src.graph.routing import classify_blast_radius, requires_human_approval, DI
 from src.graph.policy import REVERSIBLE_WRITE_TOOLS
 from src.tools.sre_tool import notify_slack
 from src.tools import dispatcher
+from src.tools.prometheus_tool import build_preflight_queries
 
 
 def _preflight_enabled() -> bool:
-    """Pre-flight flag (default 0; MULTI_AGENT=1 enables all upgrades)."""
-    return os.getenv("MULTI_AGENT", "0") == "1" or \
-        os.getenv("REMEDIATOR_PREFLIGHT_ENABLED", "0") == "1"
+    """pre-flight flag (default 0; MULTI_AGENT=1 enables all upgrades)."""
+    return os.getenv("MULTI_AGENT", "0") == "1" or os.getenv("REMEDIATOR_PREFLIGHT_ENABLED", "0") == "1"
 
 REMEDIATOR_PREFLIGHT_QUERIES = 3
 _PREFLIGHT_EXPRS = [
@@ -38,70 +38,128 @@ _PREFLIGHT_EXPRS = [
      THROTTLE_RATE_HIGH),
 ]
 
-
 def _preflight_validate(state: AgentState, action_plan: list) -> dict:
-    """bounded pre-flight <=3 read-only metric validations of the
-    plan's premise before committing it ('would restarting X drop error_rate?').
-
-    deterministic: if every queried premise signal is ALREADY healthy, the
-    action's premise is gone -> plan content unchanged but requires_approval
-    is forced so a human confirms before the (possibly stale) action runs.
     """
+    Validate a remediation plans premise using bounded, read-only telemetry.
+    discovers queries and checks whether the incident condition still existe before allowing the 
+    remediation plan to proceed 
+    Executes no more than REMEDIATOR_PREFLIGHT_QUERIES  queries
+    """
+
     service = (state.get("affected_services") or ["unknown"])[0]
     calls, healthy_premise, errored = [], True, 0
-    for key, tmpl, threshold in _PREFLIGHT_EXPRS[:REMEDIATOR_PREFLIGHT_QUERIES]:
-        expr = tmpl.format(service=service)
-        out = dispatcher.run_tool("query_prometheus_metric", {"expr": expr})
-        ok = False
-        try:
-            ok = out is not None and not str(out).startswith("ERROR") \
-                and float(out) < threshold
-        except (TypeError, ValueError):
-            ok = False
-        if out is None or str(out).startswith("ERROR"):
-            errored += 1
-        healthy_premise = healthy_premise and ok
-        calls.append({"tool": "query_prometheus_metric", "args": {"expr": expr},
-                      "result": str(out)[:120], "signal": key, "within_threshold": ok,
-                      "ts": datetime.datetime.utcnow().isoformat(), "worker": "remediator-preflight"})
-        if len(calls) >= REMEDIATOR_PREFLIGHT_QUERIES:
-            break
 
-    if calls and errored == len(calls):
-        # fail closed: every pre-flight query failed, so nothing confirms the
-        # plan's premise; the action must not run unattended on a guess
-        print("[remediator] pre-flight: ALL queries failed -> forcing human approval")
-        for a in action_plan:
-            a["requires_approval"] = True
-        return {"tool_invocations": calls,
-                "message_ledger": [{"timestamp": datetime.datetime.utcnow().isoformat(),
-                                    "from_worker": "remediator", "kind": "note",
-                                    "content": "pre-flight: all validation queries failed; "
-                                               "premise unconfirmed, human approval required"}],
-                "budget": {"spent_iterations": 1},
-                "requires_approval": True}
-
-    ledger_note = {
-        "timestamp": datetime.datetime.utcnow().isoformat(),
-        "from_worker": "remediator", "kind": "note",
-        "content": f"pre-flight validation: {len(calls)} query(ies), premise_still_valid="
-                   f"{not healthy_premise}",
+    thresholds = {
+        "error_rate": ERROR_RATE_WARNING,
+        "p99_latency_s": P99_LATENCY_WARNING,
+        "throttle_error_rate": THROTTLE_RATE_HIGH,
     }
-    out = {"tool_invocations": calls, "message_ledger": [ledger_note],
-           "budget": {"spent_iterations": 1}}
-    if healthy_premise and action_plan:
-        print("[remediator] pre-flight: premise already healthy — forcing human approval")
-        for a in action_plan:
-            a["requires_approval"] = True
-        out["requires_approval"] = True
-        out["action_plan"] = action_plan
-    return out
+    discovery, queries = {}, []
+
+    def force_approval(reason: str) -> dict:
+        for action in action_plan:
+            action["requires_approval"] = True
+        
+        return {
+            "tool_invocations": calls,
+            "message_ledger": [{
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                "from_worker": "remediator",
+                "kind": "note",
+                "content": reason,
+            }],
+            "budget": {"spent_iterations": 1},
+            "requires_approval": True,
+        }
+
+    queries, discovery = build_preflight_queries(service, window="5m")
+
+    queries = queries[:REMEDIATOR_PREFLIGHT_QUERIES]
+    if not queries:
+        print("[remediator] pre-flight: no supported metric queries -> human approval")
+
+        return force_approval(
+            f"Preflight metric discovery unavailable: "
+            f"{discovery.get('status', 'unknown')}; "
+            "premise unconfirmed, human approval required"
+        )
+
+    unknown_signals = [k for k, _ in queries if k not in thresholds]
+    if unknown_signals:
+        return force_approval(
+            f"Preflight has no thresholds for signals {unknown_signals}; "
+            "human approval required"
+        )
+
+    for key, expr in queries:
+        threshold = thresholds[key]
+        
+        try:
+            out = dispatcher.run_tool("query_prometheus_metric", {"expr": expr})
+        except Exception as e:
+            out = f"ERROR: {e}"
+        ok = False
+
+        try: 
+            value = float(out)
+            if not isfinite(value) or value < 0:
+                raise ValueError("Invalid metric value")
+        
+            ok = value < threshold
+        except (TypeError, ValueError):
+            errored += 1
+        
+        healthy_premise = healthy_premise and ok
+        
+        calls.append({
+            "tool": "query_prometheus_metric",
+            "args": {"expr": expr},
+            "result": str(out)[:120],
+            "signal": key,
+            "within_threshold": ok,
+            "ts": datetime.datetime.now(datetime.UTC).isoformat(),
+            "worker": "remediator-preflight"
+        })
+
+        #failed closed if even one required validation query failed
+        if errored:
+            print("[remediator] pre-flight: query failure -> forcing human approval")
+
+            return force_approval(
+                f"Preflight: {errored}/{len(calls)} query(s) failed; "
+                "premise incompletely validated human approval required"
+            )
+
+            ledger_note = {
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                "from_worker": "remediator",
+                "kind": "note",
+                "content": (
+                    f"Preflight discovery family={discovery.get('family')}; "
+                    f"{len(calls)} query(ies); "
+                    f"premise_still_valida={not healthy_premise}"
+                )
+            }
+            out = {
+                "tool_invocations": calls,
+                "message_ledger": [ledger_note],
+                "budget": {"spent_iterations": 1}
+            }
+            if healthy_premise and action_plan:
+                print("[remediator] pre-flight: premise already healthy -> human approval")
+
+                for action in action_plan:
+                    action["requires_approval"]=True
+                out["requires_approval"] = True
+                out["action_plan"] = action_plan
+            return out
 
 
 def _maybe_preflight(state: AgentState, action_plan: list, needs_approval: bool) -> dict:
     """run the bounded pre-flight mini-loop on NOVEL paths only
-    (diagnosis_mode == deep_agents); runbook/deterministic plans pass through
+    (diagnosis_mode == deep_agents) runbook/deterministic plans pass through
     byteidentical."""
+
     if not (_preflight_enabled() and state.get("diagnosis_mode") == "deep_agents"
             and action_plan):
         return {"action_plan": action_plan, "requires_approval": needs_approval}
@@ -114,7 +172,6 @@ def _maybe_preflight(state: AgentState, action_plan: list, needs_approval: bool)
 
 
 #remediator node
-
 def _plan_citations(state: AgentState, cap: int = 3) -> list:
     """tool-result lines from the investigation scratchpad — the evidence a plan
     must carry so a human (or the attribution report) can see what grounded it."""
