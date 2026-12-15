@@ -16,11 +16,12 @@ import os
 import datetime
 import time
 
+from math import isfinite
 from dataclasses import asdict, dataclass, field
 from langgraph.types import interrupt
 from src.graph.state import AgentState, ResolutionStatus
 from src.tools.sre_tool import execute_remediation, notify_slack, check_alert_status
-from src.tools.prometheus_tool import collect_incident_signals
+from src.tools.prometheus_tool import collect_incident_signals, build_preflight_queries
 from src.tools.kg_tool import append_past_incident, get_dependencies
 from src.graph.policy import idem_key
 
@@ -59,9 +60,11 @@ def _executor_receipts_enabled() -> bool:
     return os.getenv("MULTI_AGENT", "0") == "1" or \
         os.getenv("EXECUTOR_RECEIPTS_ENABLED", "0") == "1"
 
+def _parse_utc(ts:str) -> datetime.datetime:
+    dt = datetime.datetime.fromisoformat(ts.replace("Z","+00:00"))
+    return dt if dt.tzinfo else dt.replace(tsinfo=datetime.UTC)
 
 # node 6: human gate
-
 def human_gate_node(state: AgentState) -> dict:
     """
     check if action requires human approval
@@ -76,8 +79,7 @@ def human_gate_node(state: AgentState) -> dict:
     incident_id = state['incident_id']
 
     #handoff transfer (before the normal approval check)
-    handoff = os.getenv("MULTI_AGENT", "0") == "1" or \
-        os.getenv("HANDOFF_ENABLED", "0") == "1"
+    handoff = os.getenv("MULTI_AGENT", "0") == "1" or os.getenv("HANDOFF_ENABLED", "0") == "1"
     pkg = state.get("handoff_to_human") or {}
     if handoff and pkg and not pkg.get("presented"):
         print(f"[human_gate] Presenting handoff package for {incident_id} "
@@ -133,7 +135,7 @@ def human_gate_node(state: AgentState) -> dict:
                     "resolution_cause": "natural_calm",
                     "resolution_notes": "alert calmed before approval (live signals healthy, no action taken)",
                     "message_ledger": [{
-                        "timestamp": datetime.datetime.utcnow().isoformat(),
+                        "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
                         "from_worker": "human_gate", "kind": "note",
                         "content": "natural calm: live signals recovered before approval; plan not executed",
                     }],
@@ -223,10 +225,16 @@ def _verify_recovery(
     pre_p99 = pre_metrics.get("p99_latency_s")
     pre_error = pre_metrics.get("error_rate")
 
+    required_signals = []
+    if pre_p99 is not None and pre_p99 >= P99_LATENCY_RECOVERY:
+        required_signals.append("p99")
+    
+    if pre_error is not None and pre_error >= ERROR_RATE_WARNING:
+        required_signals.append("error_rate")
+
     def _signals():
         s = collect_incident_signals(service, window="1m")
         if s.get("p99_latency_s") is None and s.get("error_rate") is None:
-            # 1m windows go nodata on sparse span-metric backends: widen once
             s = collect_incident_signals(service, window="5m")
         return s
 
@@ -249,19 +257,15 @@ def _verify_recovery(
             curr_p99 = signals.get("p99_latency_s")
             curr_error = signals.get("error_rate")
 
-            # the alert clearing alone is not proof: a stale or diluted alert
-            # clears without any fix (the cartFailure trace credited a restart
-            # with p99/error both null). require at least one real metric.
             if curr_p99 is None and curr_error is None:
-                log_stage(alert_name, "AM_RESOLVED_NO_METRICS",
-                          "alert cleared but no metric data; cannot credit the fix")
+                log_stage(alert_name, "AM_RESOLVED_NO_METRICS", "alert cleared but no metric data; cannot credit the fix")
             else:
                 # return structured dataclass with t_clear and signal type
                 return VerificationResult(
                     verified=True,
                     p99_latency_s=curr_p99,
                     error_rate=curr_error,
-                    t_clear=datetime.datetime.utcnow().isoformat(),
+                    t_clear=datetime.datetime.now(datetime.UTC).isoformat(),
                     signal="alertmanager",
                     healthy_run_len=max(consecutive_healthy, min_consecutive),
                 )
@@ -279,7 +283,6 @@ def _verify_recovery(
                 p99_ok = True
                 log_stage(alert_name, "P99_RECOVERED", f"p99={curr_p99:.3f}s < {P99_LATENCY_RECOVERY}s")
             elif pre_p99 is not None and curr_p99 < pre_p99 * 0.5:
-                p99_ok = True
                 log_stage(alert_name, "P99_IMPROVED", f"p99 {pre_p99:.3f}s -> {curr_p99:.3f}s")
             else:
                 log_stage(alert_name, "P99_STILL_HIGH", f"p99={curr_p99:.3f}s (pre={pre_p99}s, thresh={P99_LATENCY_RECOVERY}s)")
@@ -291,25 +294,29 @@ def _verify_recovery(
                 error_ok = True
                 log_stage(alert_name, "ERROR_RATE_RECOVERED", f"error_rate={curr_error:.4f} < {ERROR_RATE_WARNING}")
             elif pre_error is not None and curr_error < pre_error * 0.5:
-                error_ok = True
                 log_stage(alert_name, "ERROR_RATE_IMPROVED", f"error_rate {pre_error:.4f} -> {curr_error:.4f}")
             else:
                 log_stage(alert_name, "ERROR_RATE_STILL_HIGH", f"error_rate={curr_error:.4f} (pre={pre_error}, thresh={ERROR_RATE_WARNING})")
 
         #require at least min_consecutive healthy checks before confirming recovery to avoid premature close on single dip
-        if p99_ok or error_ok:
+        healthy_now = (bool(required_signals) and all(p99_ok if signal=="p99" else error_ok for signal in required_signals))
+        
+        if healthy_now:
             consecutive_healthy += 1
             if first_healthy_ts is None:
-                first_healthy_ts = datetime.datetime.utcnow().isoformat()
+                first_healthy_ts = datetime.datetime.now(datetime.UTC).isoformat()
+
             log_stage(alert_name, "HEALTHY", f"consecutive={consecutive_healthy}/{min_consecutive}")
+            
             if consecutive_healthy >= min_consecutive:
                 log_stage(alert_name, "METRICS_RECOVERED", f"p99_ok={p99_ok}, error_ok={error_ok}, run_len={consecutive_healthy}")
+                
                 return VerificationResult(
                     verified=True,
                     p99_latency_s=curr_p99,
                     error_rate=curr_error,
                     t_clear=first_healthy_ts,
-                    signal="p99" if p99_ok else "error_rate",
+                    signal=required_signals[0],
                     healthy_run_len=consecutive_healthy,
                 )
         else:
@@ -363,17 +370,17 @@ def execute_node(state: AgentState) -> dict:
     log_stage(incident_id, "EXECUTION_START", f"plan has {len(state.get('action_plan', []))} actions")
 
     # gate-1: claim (capture the timestamp the moment the agent takes the wheel)
-    t_claim = datetime.datetime.utcnow().isoformat()
+    t_claim = datetime.datetime.now(datetime.UTC).isoformat()
     claim_id = state["incident_id"]
 
     action_plan = state.get("action_plan", [])
-    start_ts = datetime.datetime.fromisoformat(state["alert_started_at"].replace("Z", "+00:00")).replace(tzinfo=None)
-    invoked_ts = datetime.datetime.fromisoformat(state["agent_invoked_at"].replace("Z", "+00:00")).replace(tzinfo=None)
+    start_ts = _parse_utc(state["alert_started_at"])
+    invoked_ts = _parse_utc(state["agent_invoked_at"])
     approved_by = state.get("approved_by")
 
     all_success = True
     updated_plan = []
-    receipts: List[Dict[str, Any]] = []  # Typed execution receipt dicts
+    receipts: List[Dict[str, Any]] = [] 
 
     executed_keys = list(state.get("executed_action_keys", []))
     
@@ -410,7 +417,7 @@ def execute_node(state: AgentState) -> dict:
     # params must carry flag+variant named from investigation evidence (the alert
     # carries no answer). sre_tool routes set_feature_flag with remote=True to
     # the admin bridge, which validates the flag/variant against demo.flagd.json.
-    action_start_ts = datetime.datetime.utcnow()
+    action_start_ts = datetime.datetime.now(datetime.UTC)
     for action in action_plan:
         key = idem_key(state["incident_id"], action)
         if key in executed_keys:
@@ -454,7 +461,7 @@ def execute_node(state: AgentState) -> dict:
             "target_bound":target_bound,
             "target_bound_via": target_bound_via,
             "success":result.get("success") or False,
-            "t_action_end": datetime.datetime.utcnow().isoformat(),
+            "t_action_end": datetime.datetime.now(datetime.UTC).isoformat(),
         })
     
         if not result.get("success"):
@@ -468,8 +475,8 @@ def execute_node(state: AgentState) -> dict:
         if result.get("success"):
             executed_keys.append(key)
 
-        # Typed receipt from the result we already have (no new network
-        # calls; the seam where the sandbox executor plugs in later.
+        # typed receipt from the result we already have (no new network
+        # calls the seam where the sandbox executor plugs in later.
         if _executor_receipts_enabled():
             try:
                 receipts.append(ExecutionReceipt(
@@ -488,7 +495,7 @@ def execute_node(state: AgentState) -> dict:
                                  "success": bool(result.get("success")),
                                  "error": str(e)})
 
-    action_executed_at = datetime.datetime.utcnow()
+    action_executed_at = datetime.datetime.now(datetime.UTC)
     action_executed_at_iso = action_executed_at.isoformat()
     # agent_mttr = time from invocation to action completion.
     # in simulation this is always 0s (deterministic path + no-op actions are instant).
@@ -542,7 +549,7 @@ def execute_node(state: AgentState) -> dict:
         final_error = result.error_rate
 
         if verified:
-            verified_at = datetime.datetime.utcnow()
+            verified_at = datetime.datetime.now(datetime.UTC)
             verified_at_iso = verified_at.isoformat()
             t_clear_polled = result.t_clear
             business_mttr = int((verified_at - start_ts).total_seconds())
@@ -575,7 +582,7 @@ def execute_node(state: AgentState) -> dict:
         status = ResolutionStatus.FAILED.value
         print(f"[execute] Done: Agent MTTR={agent_mttr}s  success=False")
 
-    # gate 5 : attribution uses TRUE recovery time (range-backfill)
+    # gate 5 : attribution uses TRUE recovery time 
     # not the polled timestamp above
     tool_name = action_plan[0]["tool"] if action_plan else ""
     tolerance = DELTA_EFFECT_SECONDS.get(tool_name, 30) + VERIFICATION_OVERHEAD_SECONDS
@@ -592,7 +599,7 @@ def execute_node(state: AgentState) -> dict:
         threshold=threshold,
         t_action_start=action_start_ts,
         t_action_end=action_executed_at,
-        t_now=datetime.datetime.utcnow(),
+        t_now=datetime.datetime.now(datetime.UTC),
         comparison=comparison,
         t_clear_polled=t_clear_polled,
         polled_healthy_run_len=polled_healthy,
