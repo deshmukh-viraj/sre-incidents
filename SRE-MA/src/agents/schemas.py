@@ -3,16 +3,16 @@ from dataclasses import dataclass
 from typing import List, Optional, Dict, Any, Literal
 
 class IncidentSummaryOutput(BaseModel):
-    severity: str = Field(description="SEV1 through SEV5")
-    summary: str = Field(description="2-sentence plain english incident summary")
-    affected_services : List[str] = Field(description="list of affected service names")
+    severity: str = Field(description="sev1 to sev5")
+    summary: str = Field(description="short plain english summary of the incident")
+    affected_services : List[str] = Field(description="affected service names")
 
 class HypothesisOutput(BaseModel):
-    hypothesis: str = Field(description="plain english root cause theory")
-    evidence: List[str] = Field(description="supporting signal snippets")
-    confidence: float = Field(ge=0.0, le=1.0, description="0.0 to 1.0")
-    alternative: Optional[str]= Field(default=None, description="competing explanation")
-    supporting_runbook: Optional[str]= Field(default=None, description="runbook ID")
+    hypothesis: str = Field(description="root cause in plain english")
+    evidence: List[str] = Field(description="signals that support it")
+    confidence: float = Field(ge=0.0, le=1.0, description="0 to 1")
+    alternative: Optional[str]= Field(default=None, description="other possible cause")
+    supporting_runbook: Optional[str]= Field(default=None, description="runbook id")
 
 class DiagnosisOutput(BaseModel):
     hypotheses: List[HypothesisOutput]
@@ -40,7 +40,7 @@ class RemediationProposal(BaseModel):
 
 
 class Hypothesis(BaseModel):
-    hypothesis: str = Field(description="Plain English root cause")
+    hypothesis: str = Field(description="plain english root cause")
     evidence: List[str] = Field(default_factory=list, description="Supporting signals/logs")
     confidence: float = Field(ge=0.0, le=1.0)
     alternative: Optional[str] = None
@@ -61,13 +61,8 @@ class CommunicatorOutput(BaseModel):
     war_room_summary: str
     escalation_message: Optional[str] = None
 
-
-# --------------------------------------------------------------------------
-# Typed roster contracts. Extended here, never recreated elsewhere.
-# --------------------------------------------------------------------------
-
 class IncidentContext(BaseModel):
-    """typed incident identity for handoffs / ledger entries."""
+    """incident id and basic details for handoffs and ledger entries"""
     incident_id: str
     alert_name: Optional[str] = None
     severity: Optional[str] = None
@@ -76,8 +71,7 @@ class IncidentContext(BaseModel):
     started_at: Optional[str] = None
 
 class HypothesisReport(BaseModel):
-    """Typed single-worker hypothesis emission: superset of HypothesisOutput
-    plus the fields downstream routing consumes."""
+    """one worker hypothesis with the fields routing needs"""
     hypothesis: str
     evidence: List[str] = Field(default_factory=list)
     confidence: float = Field(ge=0.0, le=1.0)
@@ -86,13 +80,12 @@ class HypothesisReport(BaseModel):
     diagnosis_mode: Optional[str] = None
     source: Optional[str] = None
 
-# ActionPlan is an alias for ActionPlanOutput — one definition, canonical name.
+# ActionPlan is the same as ActionPlanOutput use one name
 ActionPlan = ActionPlanOutput
 
 @dataclass
 class VerificationResult:
-    """post-execution verification snapshot (moved verbatim from
-    execution_agent.py — the math consumer, _verify_recovery, is unchanged)."""
+    """snapshot after an action moved from execution agent the math is the same"""
     verified: bool
     p99_latency_s: Optional[float] = None
     error_rate: Optional[float] = None
@@ -101,27 +94,26 @@ class VerificationResult:
     healthy_run_len: int = 0
 
 class VerificationChallenge(BaseModel):
-    """Verifier output: an adversarial check of one diagnosis claim."""
+    """verifier check of one diagnosis claim"""
     claim: str = Field(description="the diagnosis claim under test")
     disproof_queries: List[str] = Field(default_factory=list,
-                                        description="read-only PromQL queries using ONLY exact metric names from the allowed list given in the prompt (empty list beats an invented one)")
+                                        description="promql using only metric names from the prompt leave empty instead of guessing")
     verdict: Literal["upheld", "contradicted", "unverifiable"]
     confidence: float = Field(ge=0.0, le=1.0)
     reason: Optional[str] = None
 
 class HandoffMessage(BaseModel):
-    """One entry in the message ledger or the human handoff package."""
+    """one message in the ledger or the human handoff"""
     timestamp: str
     from_worker: str
-    to_worker: Optional[str] = None  # None => addressed to the human
-    kind: str = Field(description="note | handoff | escalation")
+    to_worker: Optional[str] = None  # None means the message is for the human
+    kind: str = Field(description="note or handoff or escalation")
     content: str
     options: List[str] = Field(default_factory=list,
-                               description="choices offered to the human when to_worker is None")
+                               description="options for the human when to_worker is None")
 
 class Budget(BaseModel):
-    """One global budget per run. Extends (not replaces) the existing
-    recursion/token counters; reasoning workers decrement it."""
+    """one budget for the whole run it adds to the existing counters"""
     max_iterations_total: int = 24
     max_tokens_total: int = 400_000
     spent_iterations: int = 0
@@ -140,8 +132,7 @@ class Budget(BaseModel):
         return self.iterations_exhausted or self.tokens_exhausted
 
 class ExecutionReceipt(BaseModel):
-    """Typed receipt for one executed (or DRY-RUN) action — the seam where
-    the sandbox executor plugs in later."""
+    """receipt for one run or dry run action this is where the sandbox executor plugs in later"""
     action: str
     tool: str
     params: Dict[str, Any] = Field(default_factory=dict)
