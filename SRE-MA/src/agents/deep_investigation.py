@@ -41,6 +41,15 @@ INVESTIGATOR_PROMPT = (
     "You are an SRE investigating an incident with no matching runbook.\n"
     "Your job is to check live data, find the root cause, and either propose a fix or escalate with clear evidence.\n\n"
 
+    "0. Evidence source discovery:\n"
+    "- At the beginning of an unfamiliar investigation, call discover_evidence_sources() once.\n"
+    "- Inspect the configured sources and their declared read-only capabilities.\n"
+    "- A configured source does NOT guarantee connectivity or available data.\n"
+    "- Do not query sources explicitly marked disabled or unconfigured.\n"
+    "- Use the existing investigation tools appropriate to the available capabilities.\n"
+    "- Preserve EMPTY, UNAVAILABLE and ERROR as distinct outcomes. Never interpret missing evidence as service health.\n"
+    "- This inventory does not replace service-level telemetry discovery. Use discover_prometheus_telemetry() when investigating metrics.\n\n"
+
     "1. Discovering metrics and topology:\n"
     "- Before writing PromQL for the primary service, call discover_prometheus_telemetry(primary_service).\n"
     "- Use the returned metric and label names as your starting point. Do not guess or assume HTTP, RPC, or DB metrics exist.\n"
