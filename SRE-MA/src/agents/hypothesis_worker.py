@@ -112,6 +112,7 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
     ])
 
     report.task_id = task.task_id
+    report.tool_observations = collect_tool_observations(messages, task.task_id)
     return report
 
 def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "")-> HypothesisReport:
@@ -120,3 +121,32 @@ def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "")-> Hy
         return _run_hypothesis_worker(task, incident_context)
     finally:
         restore_investigation_cache(token)
+
+def collect_tool_observations(messages, task_id):
+    """Preserve actual tool calls and their returned results"""
+
+    calls = {}
+    observations = []
+
+    for m in messages:
+        for call in getattr(m, "tool_calls", []) or []:
+            calls[call["id"]] = call
+        
+        if m.type != "tool":
+            continue
+        
+        call_id = getattr(m, "tool_call_id", None)
+        call = calls.get(call_id)
+
+        if call is None:
+            continue
+
+        observations.append({
+            "evidence_id": f"{task_id}:{call_id}",
+            "tool": call["name"],
+            "arguments": call.get("args", {}),
+            "result": message.content,
+            "status": getattr(m, "status", "success")
+
+        })
+    return observations
