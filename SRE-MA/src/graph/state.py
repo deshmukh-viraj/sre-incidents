@@ -255,8 +255,8 @@ def initial_state(incident_id: str, raw_signals: Dict[str, Any]) -> AgentState:
         token_cost_usd=0.0,
         model_used=None,
 
-        alert_started_at=raw_signals.get('alert_started_at') or datetime.datetime.utcnow().isoformat(),
-        agent_invoked_at=datetime.datetime.utcnow().isoformat(),
+        alert_started_at=raw_signals.get('alert_started_at') or datetime.datetime.now(datetime.UTC).isoformat(),
+        agent_invoked_at=datetime.datetime.now(datetime.UTC).isoformat(),
         action_executed_at=None,
         verified_at=None,
         errors=[],
