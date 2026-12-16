@@ -332,3 +332,25 @@ class PrometheusBackend(MetricsBackend):
             "result_type": result_type,
             "samples": samples,
         }
+
+    def supported_capabilities(self) -> List[str]:
+        """
+        declare the additional telemtry discovery and query operations implemented by
+        this prometheus adapter
+        """
+        capabilities = super().supported_capabilities()
+
+        optional_methods = {
+            "metric_name_discovery": "metric_names",
+            "service_telemetry_discovery": "discover_service",
+            "metric_metadata_discovery": "metadata",
+            "metric_series_discovery": "series",
+            "labeled_metric_query": "labeled_instant",
+            "structured_metric_query": "execute_query"
+        }
+
+        for capability, method in optional_methods.items():
+            if callable(getattr(self, method_name, None)):
+                capabilities.append(capability)
+        
+        return capabilities
