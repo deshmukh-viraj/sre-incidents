@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.tools import tool
 
+from src.tools.evidence import EvidenceRecord, EvidenceResult, EvidenceStatus
 from src.graph.policy import ALLOWED_WRITE_TOOLS
 from src.tools.backends.registry import get_backend, discover_evidence_capabilities as _discover_evidence_capabilities
 from src.tools.kg_tool import (
@@ -276,14 +277,54 @@ def execute_prometheus_plan(
             window=window, quantile=quantile,
         )
         result = backend.execute_query(plan["promql"], limit=50)
+        raw_status = str(result.get("status", "")).lower()
+
+        status_map = {
+            "data": "ok",
+            "empty": "empty",
+            "backend_unavailable": "unavailable",
+            "query_error": "error"
+        }
+        evidence_status = status_map.get(raw_status, "error")
+        samples = result.get("samples", [])
+        records = [
+            EvidenceRecord(
+                kind="metric",
+                service=service,
+                name=metric,
+                value=sample.get("value"),
+                timestamp=str(sample["timestamp"]) if sample.get("timestamp") is not None else None,
+                labels=sample.get("labels") or {},
+                attributes={"result_type": result.get("result_type"), "operation": operation},   
+            )
+            for sample in samples
+        ]
+
+        evidence = EvidenceResult(
+            source=backend.cfg.adapter,
+            capability="metric_query",
+            status=evidence_status,
+            service=service,
+            query=plan["promql"],
+            records=records,
+            error=result.get("error"),
+            metadata={
+                "metric":metric,
+                "operation":operation,
+                "raw_status":result.get("status")
+            }
+        )
+
         return json.dumps({
             "status": result["status"],
-            "service": service,
-            "query_plan": plan,
-            "result_type": result.get("result_type"),
-            "samples": result.get("samples", []),
-            "error": result.get("error"),
-        }, indent=2, default=str)
+            "service":service,
+            "query_plan":plan,
+            "result_type":result.get("result_type"),
+            "samples":samples,
+            "error":result.get("error"),
+            "evidence":evidence.dict(),
+        }, indent=2, dafault=str)
+
 
     except (ValueError, TypeError, KeyError) as exc:
         return json.dumps({"status": "PLAN_REJECTED", "reason": str(exc)})
@@ -313,39 +354,77 @@ def query_service_logs(
         def _run():
             backend = get_backend("logs")
             if backend is None:
-                return {"available": False, "reason": "logs backend disabled"}
-
+                evidence = EvidenceResult(
+                    source="unknown",
+                    capability="log_search",
+                    status="unavailable",
+                    service=svc,
+                    error="Logs backend is diables"
+                )
+                return {"evidence": evidence, "backend":None}
+            
             lookback = 15
             start_ns = end_ns = None
             if start:
+                
                 from datetime import datetime, timezone
                 s_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
                 e_dt = datetime.fromisoformat(end.replace("Z", "+00:00")) if end else datetime.now(timezone.utc)
+                
                 start_ns, end_ns = int(s_dt.timestamp() * 1e9), int(e_dt.timestamp() * 1e9)
+                
                 lookback = max(1, min(60, int((e_dt - s_dt).total_seconds() / 60)))
 
             selector = backend._selector(service=svc, text=text or None, level=level or None)
             records = backend.query(selector, limit=200, lookback_minutes=lookback, start_ns=start_ns, end_ns=end_ns)
-            return {
-                "available": bool(records),
-                "backend": backend.cfg.adapter,
-                "records": records,
-                "reason": None if records else "no log lines matched",
-            }
+            
+            evidence_records = [
+                EvidenceRecord(
+                    kind="log",
+                    service=record.get("service") or svc,
+                    timestamp=record.get("timestamp"),
+                    name=record.get("level"),
+                    message=str(record.get("message", record.get("body", ""))),
+                    value=record,
+                    attributes=dict(record),
+                )
+                for record in records
+            ]
+
+            evidence = EvidenceResult(
+                source=backend.cfg.adapter,
+                capability="log_search",
+                status="ok" if evidence_records else "empty",
+                service=svc,
+                query=selector,
+                records=evidence_records,
+                metadata={"record_count": len(evidence_records)}
+            )
+            
+            return {"evidence": evidence, "backend": backend.cfg.adapter,}
 
         result = _cached_read(f"logs:{svc}:{start}:{end}:{text}:{level}", _run)
+    
     except Exception as exc:
         return f"signal unavailable: log backend error: {exc}"
 
     if isinstance(result, str):
         return result
-    if not result.get("available"):
-        return f"signal unavailable (backend={result.get('backend', 'unknown')}): {result.get('reason', 'no matching logs')}"
 
-    rows = [f"backend={result['backend']} records={len(result['records'])}"]
-    for r in result["records"][:20]:
-        msg = str(r.get("message", r.get("body", r)))[:200]
-        rows.append(f"[{r.get('level', '?')}] {r.get('service', svc)}: {msg}")
+    evidence = result["evidence"]
+    if evidence.status == "unavailable":
+        return "signal unavailable: logs backend is disable"
+    
+    if evidence.status == "empty":
+        return f"backend={result['backend']} "
+        f"status=empty records=0 "
+        f"(NO matching for service={svc})"
+    
+    rows = [f"backend={result['backend']}, status={evidence.status}, records={len(result['records'])}"]
+    
+    for r in evidence.records[:20]:
+        rows.append(f"[{r.name or '?'}], {r.service or svc}, {r.message or ''}[:200]")
+    
     return "\n".join(rows)
 
 
@@ -357,28 +436,73 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
         return "signal unavailable: service is required"
 
     try:
-        tempo = get_backend("traces")
-        if tempo is None:
-            return "signal unavailable: no traces backend in this environment pack (traces disabled)"
-        spans = _cached_read(
+        backend = get_backend("traces")
+        if backend is None:
+            evidence = EvidenceResult(
+                source="unknown",
+                capability="trace_search",
+                status="unavailable",
+                service=svc,
+                error="Traces backend is not configured"
+            )
+            return evidence.model_dump_json(indent=2)
+        
+        spans = _cached-read(
             f"traces:{svc}:{lookback_minutes}:{min_duration_ms}",
-            lambda: tempo.search(
-                svc,
-                lookback_minutes=max(1, min(int(lookback_minutes), 60)),
+            lambda: backend.search(
+                svc, lookback_minutes=max(1, min(int(lookback_minutes), 60)),
                 min_duration_ms=int(min_duration_ms) if min_duration_ms else None,
-            ),
+            )
         )
+        if isinstance(spans, str):
+            return spans
+        
+        records = [
+            EvidenceRecord(
+                kind="trace",
+                service=svc,
+                name=span.get("root_trace_name"),
+                value=span.get("duration_ms"),
+                unit="ms",
+                evidence_ref=span.get("trace_id"),
+                attributes={"root_service": span.get("root_service")},
+            )
+            for span in spans
+        ]
+
+        evidence = EvidenceResult(
+            source=backend.cfg.adapter,
+            capability="trace_search",
+            status="ok" if evidence else "empty",
+            service=svc,
+            query=f"service={svc}, min_duration_ms={min_duration_ms}",
+            records=records,
+            metadata={
+                "lookback_minutes":lookback_minutes,
+                "record_count": len(records),
+            },
+        )
+    
     except Exception as e:
-        return f"signal unavailable: traces backend error: {e}"
+        evidence = EvidenceResult(
+            source="unknwon",
+            capability="trace_search",
+            status="erorr",
+            service=svc,
+            error=str(e)
+        )
+        return evidence.model_dump_json(indent=2)
+    
+    if evidence.status == "empty":
+        return f"signal unavailable: no trace matched service={svc} in the last {lookback_minutes}"
 
-    if isinstance(spans, str):
-        return spans
-    if not spans:
-        return f"signal unavailable: no traces matched service='{svc}' in the last {lookback_minutes}m"
-
-    rows = [f"traces for {svc} (lookback={lookback_minutes}m, n={len(spans)}):"]
-    for s in spans:
-        rows.append(f"  {s.get('trace_id')} root={s.get('root_service')} name={s.get('root_trace_name')} dur={s.get('duration_ms')}ms")
+    rows = [f"traces for {svc} (lookback={lookback_minutes}m, n={len(evidence.records)})"]
+    for r in evidence.records:
+        rows.append(
+            f" {r.evidence_ref} "
+            f"root={r.attributes.get('root_service')} "
+            f"name={r.name} dur={r.value}ms"
+        )
     return "\n".join(rows)
 
 
@@ -451,22 +575,89 @@ def query_topology(service: str) -> str:
 
 
 @tool
-def profile_prometheus_telemetry(service: str, service_label: str = "", service_value: str = "") -> str:
-    """Discover and profile live prometheus telemetry for a service."""
-    if not service or not service.strip():
-        return json.dumps({"status": "invalid_input", "reason": "Service name is required"})
+def discover_prometheus_telemetry(
+    service: str,
+    service_label: str = "",
+    service_value: str = "",
+    max_metrics: int = 80,
+    ) -> str:
+    """Discover live Prometheus telemetry using an explicit service-label mapping."""
+
+    svc = (service or "").strip()
+    if not svc:
+        return json.dumps({"status": "error", "reason": "Service name is required",})
 
     try:
         backend = get_backend("metrics")
-        if backend is None:
-            return json.dumps({"status": "backend_unavailable", "service": service})
 
-        discovery = backend.discover_service(service=service.strip(), service_value=service_value, service_label=service_label)
-        _investigation_cache.discovered_metric_names = set(discovery.get("metric_names", []))
-        profile = profile_service_telemetry(discovery)
-        return json.dumps({"service": service, "discovery": discovery, "profile": profile}, indent=2, default=str)
-    except Exception as e:
-        return json.dumps({"status": "profiling_failed", "service": service, "reason": str(e)})
+        if backend is None:
+            evidence = EvidenceResult(
+                source="unknown",
+                capability="metric_name_discovery",
+                status="unavailable",
+                service=svc,
+                error="Metrics backend is disabled",
+            )
+            return evidence.model_dump_json(indent=2)
+
+        result = backend.discover_service(
+            service=svc,
+            service_label=service_label,
+            service_value=service_value,
+            max_metrics=max(1, min(int(max_metrics), 120)),
+        )
+
+        metric_names = result.get("metric_names", [])
+
+        _investigation_cache.discovered_metric_names = set(metric_names)
+
+        raw_status = str(result.get("status", "")).lower()
+
+        if raw_status == "discovered" and metric_names:
+            status = "ok"
+        elif raw_status in {"empty", "not_found"} or not metric_names:
+            status = "empty"
+        else:
+            status = "error"
+
+        evidence = EvidenceResult(
+            source=backend.cfg.adapter,
+            capability="metric_name_discovery",
+            status=status,
+            service=svc,
+            records=[
+                EvidenceRecord(
+                    kind="metric",
+                    service=svc,
+                    name=name,
+                )
+                for name in metric_names
+            ],
+            metadata={
+                "raw_status": result.get("status"),
+                "label_names": result.get("label_names", []),
+                "service_matchers": result.get("service_matchers", []),
+                "metric_count": len(metric_names),
+            },
+            error=result.get("error"),
+        )
+
+        return json.dumps({
+            "status": result.get("status"),
+            "service": svc,
+            "discovery": result,
+            "evidence": evidence.model_dump(),
+        }, indent=2, default=str)
+
+    except Exception as exc:
+        evidence = EvidenceResult(
+            source="unknown",
+            capability="metric_name_discovery",
+            status="error",
+            service=svc,
+            error=str(exc),
+        )
+        return evidence.model_dump_json(indent=2)
 
 
 @tool
