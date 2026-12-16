@@ -5,7 +5,10 @@ from langgraph.prebuilt import create_react_agent
 
 from src.agents.utils import _get_llm
 from src.agents.investigation_schemas import HypothesisReport, HypothesisTask
-from src.tools.agent_tool import INVESTIGATION_TOOLS
+from src.tools.agent_tool import INVESTIGATION_TOOLS, reset_investigation_cache, restore_investigation_cache
+from threading import Lock
+from langchain_core.tools import StructuredTool
+
 
 WORKER_PROMPT = """
 You are a specialist SRE hypothesis investigator.
@@ -25,13 +28,44 @@ Rules:
 Return findings that can be independently checked by the supervisor.
 """
 
-def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> HypothesisReport:
+def build_bounded_tools(tools, max_tool_calls: int):
+    """enforce a shared tool call budget for one worker"""
+
+    lock = Lock()
+    spent = 0
+
+    def wrap_tool(original):
+        def invoke(**kwargs):
+            nonlocal spent
+
+            with lock:
+                if spent >= max_tool_calls:
+                    return {
+                        "status": "budget_exhausted",
+                        "message": "No further tool call permitted"
+                    }
+                spent +=1
+            return original.invoke(kwargs)
+        
+        return StructuredTool.from_function(
+            func=invoke,
+            name=original.name,
+            description=original.description,
+            args_schema=original.args_schema,
+        )
+
+    return [wrap_tool(tool) for tool in tools]
+
+
+def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> HypothesisReport:
     """Investigate one bounded hypothesis and return a structured report"""
     
     llm = _get_llm(temperature=0.1)
+    bounded_tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
+
     agent = create_react_agent(
-        model=llm.bind_tools(INVESTIGATION_TOOLS, parallel_tool_calls=True),
-        tools=INVESTIGATION_TOOLS,
+        model=llm.bind_tools(bounded_tools, parallel_tool_calls=True),
+        tools=bounded_tools,
     )
 
     task_context = f"""
@@ -79,3 +113,10 @@ def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> H
 
     report.task_id = task.task_id
     return report
+
+def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "")-> HypothesisReport:
+    token = reset_investigation_cache()
+    try:
+        return _run_hypothesis_worker(task, incident_context)
+    finally:
+        restore_investigation_cache(token)
