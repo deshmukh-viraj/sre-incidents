@@ -9,12 +9,13 @@ plus completion tools to propose remediation or escalate.
 import json
 import os
 import re
-import threading
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from langchain_core.tools import tool
 
+from contextvars import ContextVar
 from src.tools.evidence import EvidenceRecord, EvidenceResult, EvidenceStatus
 from src.graph.policy import ALLOWED_WRITE_TOOLS
 from src.tools.backends.registry import get_backend, discover_evidence_capabilities as _discover_evidence_capabilities
@@ -70,26 +71,34 @@ def catalog_for_style(style: str) -> dict:
         return {k: v for k, v in METRIC_CATALOG.items() if k in OTEL_DEMO_CATALOG}
     return {k: v for k, v in METRIC_CATALOG.items() if k not in OTEL_DEMO_CATALOG}
 
-
 def catalog_for_active_environment() -> dict:
     backend = get_backend("metrics")
     style = getattr(getattr(backend, "cfg", None), "label_style", "fintech") if backend else "fintech"
     return catalog_for_style(style)
 
 
-# Per-investigation cache to prevent duplicate queries
-_investigation_cache = threading.local()
-
+class InvestigationCache:
+    def __init__(self):
+        self.results = {}
+        self.discovered_metric_names = set()
+        
+_cache_context = ContextVar("investigation_cache", default=None)
 
 def reset_investigation_cache():
-    _investigation_cache.results = {}
-    _investigation_cache.discovered_metric_names = set()
+    return _cache_context.set(InvestigationCache())
 
+def restore_investigation_cache(token):
+    _cache_context.reset(token)
+
+def get_investigation_cache():
+    cache = _cache_context.get()
+    if cache is None:
+        cache = InvestigationCache()
+        _cache_context.set(cache)
+    return cache
 
 def _cached_read(key: str, run_fn):
-    cache = getattr(_investigation_cache, "results", None)
-    if cache is None:
-        return run_fn()
+    cache = get_investigation_cache().results
     if key in cache:
         return (f"[DUPLICATE] You already ran this exact query in this investigation. "
                 f"Recorded result: {str(cache[key])[:180]}, move to a different hypothesis.")
@@ -173,10 +182,10 @@ def discover_prometheus_telemetry(service: str, service_label: str = "", service
             service=service, service_label=service_label, service_value=service_value,
             max_metrics=max(1, min(int(max_metrics), 120))
         )
-        _investigation_cache.discovered_metric_names = set(result.get("metric_names", []))
+        get_investigation_cache().discovered_metric_names = set(result.get("metric_names", []))
         return json.dumps(result, indent=2)
     except Exception as e:
-        return f"discovery failed: {str(e)}"
+        return json.dumps({"status": "discovery_error", "error": str(e)}, indent=2)
 
 @tool
 def discover_evidence_sources() -> str:
@@ -197,7 +206,7 @@ def discover_evidence_sources() -> str:
         result = _discover_evidence_capabilities()
         return json.dumps(result, indent=2)
     except Exception as e:
-        return f"discovery failed: {str(e)}"
+        return json.dumps({"status": "discovery_error", "error": str(e)}, indent=2)
 @tool
 def execute_prometheus_plan(
     service: str,
@@ -322,8 +331,8 @@ def execute_prometheus_plan(
             "result_type":result.get("result_type"),
             "samples":samples,
             "error":result.get("error"),
-            "evidence":evidence.dict(),
-        }, indent=2, dafault=str)
+            "evidence": evidence.model_dump(),
+        }, indent=2, default=str)
 
 
     except (ValueError, TypeError, KeyError) as exc:
@@ -416,14 +425,16 @@ def query_service_logs(
         return "signal unavailable: logs backend is disable"
     
     if evidence.status == "empty":
-        return f"backend={result['backend']} "
-        f"status=empty records=0 "
-        f"(NO matching for service={svc})"
+        return (
+            f"backend={result['backend']} "
+            f"status=empty records=0 "
+            f"(NO matching for service={svc})"
+        )
     
-    rows = [f"backend={result['backend']}, status={evidence.status}, records={len(result['records'])}"]
+    rows = [f"backend={result['backend']}, status={evidence.status}, records={len(evidence.records)}"]
     
     for r in evidence.records[:20]:
-        rows.append(f"[{r.name or '?'}], {r.service or svc}, {r.message or ''}[:200]")
+        rows.append(f"[{r.name or '?'}], {r.service or svc}, {(r.message or '')[:200]}")
     
     return "\n".join(rows)
 
@@ -497,10 +508,10 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
         return evidence.model_dump_json(indent=2)
     
     except Exception as e:
-        evidence = EvidenceResult(
-            source="unknwon",
+        return EvidenceResult(
+            source="unknown",
             capability="trace_search",
-            status="erorr",
+            status="error",
             service=svc,
             error=str(e)
         ).model_dump_json(indent=2)
@@ -609,7 +620,7 @@ def discover_prometheus_telemetry(
 
         metric_names = result.get("metric_names", [])
 
-        _investigation_cache.discovered_metric_names = set(metric_names)
+        get_investigation_cache().discovered_metric_names = set(metric_names)
 
         raw_status = str(result.get("status", "")).lower()
 
@@ -678,7 +689,7 @@ def list_metrics(service: str) -> str:
             if not callable(discover):
                 return "ERROR: Active metrics backend does not support dynamic service discovery"
             result = discover(service=svc)
-            _investigation_cache.discovered_metric_names = set(result.get("metric_names", []))
+            get_investigation_cache().discovered_metric_names = set(result.get("metric_names", []))
     except Exception as e:
         result = {"status": "backend_unavailable", "reason": str(e)}
 
