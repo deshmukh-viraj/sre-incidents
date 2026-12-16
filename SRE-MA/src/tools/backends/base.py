@@ -86,6 +86,8 @@ class MetricsBackend(ABC):
     def __init__(self, cfg: BackendConfig):
         self.cfg = cfg
 
+    def supported_capabilities(self) -> List[str]:
+        return ["metric_query", "metric_range", "named_metric_templates"]
     @property
     def url(self) -> str:
         return self.cfg.url
@@ -118,6 +120,9 @@ class LogsBackend(ABC):
 
     kind = "logs"
 
+    def supported_capabilities(self) -> List[str]:
+        return ["log_search", "named_log_search","selector_building"]
+
     def __init__(self, cfg: BackendConfig):
         self.cfg = cfg
 
@@ -147,6 +152,9 @@ class TracesBackend(ABC):
 
     kind = "traces"
 
+    def supported_capabilities(self) -> List[str]: 
+        return ["trace_search"]
+        
     def __init__(self, cfg: BackendConfig):
         self.cfg = cfg
 
