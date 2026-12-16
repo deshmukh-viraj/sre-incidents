@@ -433,7 +433,12 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
     """Return recent trace summaries for a service (id, root service, duration, start)."""
     svc = (service or "").strip()
     if not svc:
-        return "signal unavailable: service is required"
+        return EvidenceResult(
+            source="unknown",
+            capability="trace_search",
+            status="error",
+            error="service name is required",
+        ).model_dump_json(indent=2)
 
     try:
         backend = get_backend("traces")
@@ -447,7 +452,7 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
             )
             return evidence.model_dump_json(indent=2)
         
-        spans = _cached-read(
+        spans = _cached_read(
             f"traces:{svc}:{lookback_minutes}:{min_duration_ms}",
             lambda: backend.search(
                 svc, lookback_minutes=max(1, min(int(lookback_minutes), 60)),
@@ -457,23 +462,30 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
         if isinstance(spans, str):
             return spans
         
-        records = [
-            EvidenceRecord(
-                kind="trace",
-                service=svc,
-                name=span.get("root_trace_name"),
-                value=span.get("duration_ms"),
-                unit="ms",
-                evidence_ref=span.get("trace_id"),
-                attributes={"root_service": span.get("root_service")},
-            )
-            for span in spans
-        ]
+        records = []
+        for span in spans:
+            start_ns = span.get("start_unix_nano")
+            timestamp=None
 
+            if start_ns:
+                timestamp = datetime.fromtimestamp(int(start_ns) / 1_000_000_000, tz=timezone.utc).isoformat()
+
+            records.append(
+                EvidenceRecord(
+                    kind="trace",
+                    service=span.get("root_service") or svc,
+                    timestamp = timestamp,
+                    name = span.get("root_trace_name"),
+                    value = span.get("duration_ms"),
+                    unit="ms",
+                    evidence_ref=span.get("trace_id"),
+                    attributes={"root_service": span.get("root_service")}
+                )
+            )
         evidence = EvidenceResult(
             source=backend.cfg.adapter,
             capability="trace_search",
-            status="ok" if evidence else "empty",
+            status="ok" if records else "empty",
             service=svc,
             query=f"service={svc}, min_duration_ms={min_duration_ms}",
             records=records,
@@ -482,6 +494,7 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
                 "record_count": len(records),
             },
         )
+        return evidence.model_dump_json(indent=2)
     
     except Exception as e:
         evidence = EvidenceResult(
@@ -490,22 +503,9 @@ def query_traces(service: str, lookback_minutes: int = 10, min_duration_ms: int 
             status="erorr",
             service=svc,
             error=str(e)
-        )
-        return evidence.model_dump_json(indent=2)
+        ).model_dump_json(indent=2)
     
-    if evidence.status == "empty":
-        return f"signal unavailable: no trace matched service={svc} in the last {lookback_minutes}"
-
-    rows = [f"traces for {svc} (lookback={lookback_minutes}m, n={len(evidence.records)})"]
-    for r in evidence.records:
-        rows.append(
-            f" {r.evidence_ref} "
-            f"root={r.attributes.get('root_service')} "
-            f"name={r.name} dur={r.value}ms"
-        )
-    return "\n".join(rows)
-
-
+  
 @tool
 def get_feature_flags(service: str = "") -> str:
     """Return current feature-flag variants, narrowed to flags matching the service."""
@@ -713,7 +713,6 @@ def escalate_with_reason(reason: str) -> str:
 
 READ_TOOLS = [
     execute_prometheus_plan,
-    profile_prometheus_telemetry,
     discover_prometheus_telemetry,
     discover_evidence_sources,
     query_prometheus_metric,
