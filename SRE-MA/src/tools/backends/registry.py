@@ -94,3 +94,99 @@ def service_tier(service: str) -> Optional[str]:
 def reset_cache():
     """drop cached instances (used by tests and after config changes)."""
     _BACKEND_CACHE.clear()
+
+def discover_evidence_capabilities() -> Dict[str, Any]:
+    """
+    describe the evidence sources configured in the active environment.r
+    reads adapter configuration and each adapter's declared capabilitiet.
+    this function does not issue queries or test remote connectivity.
+    """
+    environment = active_environment()
+
+    try:
+        pack = _load_pack(environment)
+    except Exception as exc:
+        return {
+            "status": "configuration_error",
+            "environment": environment,
+            "sources": {},
+            "error": str(exc),
+        }
+
+    sources = {}
+
+    for kind, section in pack.items():
+        if not isinstance(section, dict):
+            continue
+
+        # only consider entries that look like backend configurations.
+        if not any(key in section for key in ("adapter", "url", "enabled")):
+            continue
+
+        adapter = section.get("adapter")
+
+        if section.get("enabled", True) is False:
+            sources[kind] = {
+                "status": "disabled",
+                "adapter": adapter,
+                "capabilities": [],
+            }
+            continue
+
+        if not section.get("url"):
+            sources[kind] = {
+                "status": "unconfigured",
+                "adapter": adapter,
+                "capabilities": [],
+            }
+            continue
+
+        try:
+            backend = get_backend(kind)
+
+            if backend is None:
+                sources[kind] = {
+                    "status": "disabled",
+                    "adapter": adapter,
+                    "capabilities": [],
+                }
+                continue
+
+            capability_method = getattr(
+                backend, "supported_capabilities", None
+            )
+
+            if not callable(capability_method):
+                sources[kind] = {
+                    "status": "unsupported_adapter_contract",
+                    "adapter": adapter,
+                    "capabilities": [],
+                }
+                continue
+
+            capabilities = capability_method()
+
+            sources[kind] = {
+                "status": "configured",
+                "adapter": adapter,
+                "capabilities": sorted(set(capabilities)),
+            }
+
+        except Exception as exc:
+            sources[kind] = {
+                "status": "configuration_error",
+                "adapter": adapter,
+                "capabilities": [],
+                "error": str(exc),
+            }
+
+    return {
+        "status": "described",
+        "environment": environment,
+        "sources": sources,
+        "limitations": [
+            "Configured capabilities do not prove remote connectivity.",
+            "Runtime query failures must be handled by the evidence layer.",
+            "An empty query result is not evidence of service health.",
+        ],
+    }
