@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from langchain_core.tools import tool
 
 from src.graph.policy import ALLOWED_WRITE_TOOLS
-from src.tools.backends.registry import get_backend
+from src.tools.backends.registry import get_backend, discover_evidence_capabilities as _discover_evidence_capabilities
 from src.tools.kg_tool import (
     SERVICE_METRICS,
     find_active_upstream_incident,
@@ -177,7 +177,26 @@ def discover_prometheus_telemetry(service: str, service_label: str = "", service
     except Exception as e:
         return f"discovery failed: {str(e)}"
 
+@tool
+def discover_evidence_sources() -> str:
+    """
+    discover the evidence sources and read only capabilities configured in the active
+    SRE environments.
+    
+    Reports which metrics, logs, and traces backends are configured and which operations 
+    their adapters declare.
 
+    this is a configuration inventory, not a connectivity test
+    
+    USE this tool at the beginning of an unfamiliar investigation to understand 
+    which evidence capabilities available to you.
+    """
+
+    try:
+        result = _discover_evidence_capabilities()
+        return json.dumps(result, indent=2)
+    except Exception as e:
+        return f"discovery failed: {str(e)}"
 @tool
 def execute_prometheus_plan(
     service: str,
@@ -505,6 +524,7 @@ READ_TOOLS = [
     execute_prometheus_plan,
     profile_prometheus_telemetry,
     discover_prometheus_telemetry,
+    discover_evidence_sources,
     query_prometheus_metric,
     query_prometheus_series,
     query_service_logs,
