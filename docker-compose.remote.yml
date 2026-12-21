@@ -10,13 +10,7 @@ services:
       -L 0.0.0.0:9091:localhost:9090 ubuntu@${VM_IP}"
     volumes:
       - ${HOME}/.ssh/aws-sandbox.pem:/key/aws-sandbox.pem:ro
-
-  # aws-tunnel: adds the forwards prom-tunnel does not provide:
-  # 1) reverse forward: AWS Prometheus -> here -> alertmanager:9093
-  # 2) admin bridge: agent's set_feature_flag writes the demo flag file on AWS
-  # 3) browser forward: WSL -> AWS Prometheus UI
-  # 4) logs backend: WSL/agent -> otel-demo OpenSearch (port discovered at boot)
-  # 5) knowledge-graph: agent -> VM's neo4j (in-network only)
+      
   aws-tunnel:
     image: alpine:3.20
     command: >
@@ -43,8 +37,8 @@ services:
   
     ports:
       - "127.0.0.1:${REMOTE_PROM_UI_PORT}:${REMOTE_PROM_UI_PORT}"
-      # WSL access to the demo OpenSearch (agent queries it in-docker as
-      # http://aws-tunnel:${OPENSEARCH_FWD_PORT:-9200}); 9299 avoids WSL clashes
+      # WSL access to the demo OpenSearch 
+      # http://aws-tunnel:${OPENSEARCH_FWD_PORT:-9200})
       - "127.0.0.1:9299:${OPENSEARCH_FWD_PORT:-9200}"
 
   agent:
@@ -52,10 +46,6 @@ services:
       - PROMETHEUS_URL=http://prom-tunnel:9091
       - SRE_ENVIRONMENT=sandbox_compose
       - DRY_RUN=0
-      # logs backend for log_tool/query_service_logs/query_traces: the active
-      # target is the AWS otel-demo -> opensearch via the tunnel. Set
-      # LOG_BACKEND=loki (in .env or host env) to investigate the local simulator.
-
       - LOG_BACKEND=${LOG_BACKEND:-opensearch}
       - LOG_OPENSEARCH_URL=http://aws-tunnel:${OPENSEARCH_FWD_PORT:-9200}
       - NEO4J_URI=bolt://aws-tunnel:7687
