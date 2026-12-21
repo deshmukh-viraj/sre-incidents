@@ -60,7 +60,7 @@ def build_bounded_tools(tools, max_tool_calls: int):
 def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> HypothesisReport:
     """Investigate one bounded hypothesis and return a structured report"""
     
-    llm = _get_llm(temperature=0.1)
+    llm = _get_llm(temperature=0.1, role="worker")
     bounded_tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
 
     agent = create_react_agent(
@@ -92,13 +92,13 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
         "run_name": f"hypothesis-worker-{task.task_id}"
     }
     )
-
+ 
     messages = result.get("messages", [])
 
     #keep tehe complete tool observation to the report synthesizer
     transcript = "\n\n".join(f"{message.type}: {str(message.content)}" for message in messages if message.type in ("ai", "tool"))
 
-    report_llm = _get_llm(temperature=0.0).with_structured_output(HypothesisReport)
+    report_llm = _get_llm(temperature=0.0, role="worker").with_structured_output(HypothesisReport)
     report = report_llm.invoke([
         SystemMessage(content=(
             "Convert the investigation transcript into a structured HypothesisReport. "
@@ -145,7 +145,7 @@ def collect_tool_observations(messages, task_id):
             "evidence_id": f"{task_id}:{call_id}",
             "tool": call["name"],
             "arguments": call.get("args", {}),
-            "result": message.content,
+            "result": m.content,
             "status": getattr(m, "status", "success")
 
         })
