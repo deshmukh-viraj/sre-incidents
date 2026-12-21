@@ -123,7 +123,7 @@ Guidelines:
 {facts_guideline}"""
 
     try:
-        llm = _get_llm(temperature=0.1, simple=True)
+        llm = _get_llm(temperature=0.1, role="communicator")
         result = llm.with_structured_output(CommunicatorOutput, include_raw=True).invoke([HumanMessage(content=prompt)])
         if isinstance(result, dict) and "parsed" in result:
             resp = result["parsed"]
