@@ -14,7 +14,7 @@ and critic. Flag VERIFIER_ENABLED (default 0; MULTI_AGENT=1 enables all upgrades
   human gate instead of burning a second identical investigation
 - fail-open: any error -> unverifiable verdict, routing falls back to critic
   (the pre-change target)
-- verdict calls run with thinking disabled (simple=True): a 38s/6k-token hidden-
+- verdict calls run with thinking disabled: a 38s/6k-token hidden-
   reasoning call that returns a blank reason is cost without information
 
 This node does NOT re-implement critic grounding (whitelist/target-binding
@@ -111,7 +111,7 @@ def verifier_node(state: AgentState) -> dict:
                                     "disproof_queries": [], "confidence": 0.0,
                                     "reason": "no claim to verify (fail-open)"}}
 
-    llm = _get_llm(temperature=0.0, simple=True)
+    llm = _get_llm(temperature=0.0)
     evidence = _evidence_of(state)
 
     invocations, ledger = [], []
