@@ -11,6 +11,7 @@ from langgraph.prebuilt import create_react_agent
 
 import json
 import re
+import logging
 from src.agents.utils import _get_llm, calculate_cost, _accumulate_usage
 from src.tools.agent_tool import (
     ALL_TOOLS, READ_TOOLS, INVESTIGATION_TOOLS, propose_remediation, escalate_with_reason,
@@ -22,6 +23,10 @@ from src.graph.routing import (
     DB_POOL_WARNING, CIRCUIT_BREAKER_OPEN, DECLINE_RATE_HIGH,
     classify_blast_radius,
 )
+from src.graph.investigation_graph import investigate
+from src.agents.investigation_supervisor import synthesize_reports, escalation_decision
+
+logger = logging.getLogger(__name__)
 
 # maximum tool investigation rounds allowed
 MAX_ROUNDS_RUNBOOK_HIT = 4   # runbook found
@@ -241,7 +246,7 @@ def _structured_writeback(state, base_return, proposal, terminal, text_escalated
     }
 
 
-def deep_investigation_node(state) -> dict:
+def _legacy_deep_investigation_node(state) -> dict:
     """runs a multi-round diagnostic investigation for unfamiliar alerts and generates a verified resolution."""
     print(f"\n[deep_investigation] Starting investigation for {state.get('incident_id')}")
     print(f"[deep_investigation] Alert: {state.get('alert_name')} | Severity: {state.get('severity')}")
@@ -506,3 +511,85 @@ def deep_investigation_node(state) -> dict:
         print(f"[deep_investigation] Writeback: finding={str(out.get('root_cause'))[:80]!r} "
               f"evidence={len(out['hypotheses'][0]['evidence'])} entries, agent_escalated={out.get('escalate_reason')}")
     return out
+
+def build_incident_context(state) -> str:
+    """Build investigation context from the current incident"""
+
+    context = {
+        "incident_id": state.get("incident_id"),
+        "alert_name": state.get("alert_name"),
+        "severity": state.get("severity"),
+        "affected_services": state.get("affected_services", []),
+        "raw_signals": state.get("raw_signals", {}),
+        "runbook_id": state.get("runbook_id"),
+        "previous_root_cause": state.get("root_cause"),
+        "critic_feedback": state.get("critique"),
+        "verifier_result": state.get("verifier_result"),
+        "verifier_reroutes": state.get("verifier_reroutes", 0),
+        "post_action_feedback": state.get("reattack_hint"),
+    }
+    return json.dumps(context, indent=2)
+
+
+def write_investigation_result(state, reports, decision) -> dict:
+    """Translate supervisor output into the existing incident state."""
+
+    observations = {
+        observation["evidence_id"]: observation for report in reports
+        for observation in report.tool_observations
+    }
+
+    scratchpad = [
+        "tool: " + json.dumps(observation, default=str) for observation in observations.values()]
+
+    selected_evidence = [
+        json.dumps(observations[evidence_id], default=str)
+        for evidence_id in decision.evidence_ids if evidence_id in observations]
+
+    proposing = decision.status == "propose"
+
+    finding = (decision.root_cause or "Root cause remains unconfirmed")
+
+    return {
+        "diagnosis_mode": "deep_agents", "investigation_complete": True,
+        "investigation_reports": [report.model_dump(mode="json")for report in reports],
+        "investigation_decision": decision.model_dump(mode="json"),
+        "investigation_scratchpad": scratchpad,
+        "hypotheses": [{
+            "hypothesis": finding,
+            "evidence": selected_evidence,
+            "confidence": decision.confidence,
+            "supporting_runbook": None,
+        }],
+        "root_cause": (decision.root_cause if proposing else None),
+        "diagnosis_summary": (finding if proposing else decision.reason),
+        "evidence_summary": "\n".join(selected_evidence),
+        "llm_suggested_action": (decision.action if proposing else None),
+        "proposed_tool": (decision.tool if proposing else None),
+        "proposed_target": (decision.target_service if proposing else None),
+        "proposed_flag": (decision.flag if proposing else None),
+        "proposed_variant": (decision.variant if proposing else None),
+        "proposed_blast_radius": (decision.blast_radius if proposing else None),
+        "escalate_reason": (None if proposing else "agent_escalated"),
+        "action_plan": [],
+        "reattack_hint": None,
+    }
+
+def deep_investigation_node(state)-> dict:
+    """Run delegated multi-agent incident investigation"""
+    incident_id = state.get("incident_id", "unknown")
+    logger.info("Starting delegated investigation: %s", incident_id)
+
+    reports = []
+    try:
+        context = build_incident_context(state)
+        reports = investigate(context)
+        decision = synthesize_reports(incident_context=context, reports=reports)
+
+        logger.info("Investigation completed: incident=%s, workers=%d, decision=%s", incident_id, len(reports), decision.status),
+    
+    except Exception:
+        logger.exception("Delegated investigation failed: %s", incident_id)
+        decision = escalation_decision("Investigation workflow failed before a reliable diagnosis could be established")
+
+    return write_investigation_result(state=state,reports=reports,decision=decision)
