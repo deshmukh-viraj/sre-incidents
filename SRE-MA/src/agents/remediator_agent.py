@@ -450,7 +450,7 @@ def repair_proposal_node(state: AgentState) -> dict:
         from langchain_core.messages import SystemMessage, HumanMessage
         from src.agents.utils import _get_llm
         from src.agents.schemas import RemediationProposal
-        resp = _get_llm(temperature=0.0, simple=True).with_structured_output(
+        resp = _get_llm(temperature=0.0).with_structured_output(
             RemediationProposal, include_raw=False).invoke([
             SystemMessage(
                 content="You are repairing a remediation proposal the critic rejected. "
@@ -546,7 +546,7 @@ def _llm_extract_proposal(state: AgentState) -> Optional[list]:
     try:
         from src.agents.utils import _get_llm
         from src.agents.schemas import RemediationProposal
-        resp = _get_llm(temperature=0.0, simple=True).with_structured_output(
+        resp = _get_llm(temperature=0.0).with_structured_output(
             RemediationProposal, include_raw=False).invoke([
             # every LLM call must start with a system message (prompt-channel fix from trace INC-SLOBur-0F86)
             SystemMessage(content="Extract the remediation proposal from the investigation scratchpad. Return the tool call the investigator intended."),
