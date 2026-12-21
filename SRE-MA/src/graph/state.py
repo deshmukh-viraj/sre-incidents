@@ -205,7 +205,10 @@ class AgentState(TypedDict, total=False):
     handoff_to_human: Optional[Dict[str, Any]]        # handoff package {reason, options, ...}
     gate_version: Optional[str]                       # attribution gate version id
     prompt_versions: Dict[str, str]                   # worker -> prompt version
-    approval_notified: bool                           # dedupes the human_gate slack page on resume
+    approval_notified: bool    
+    
+    investigation_reports: List[Dict[str, Any]]
+    investigation_decision: Optional[Dict[str, Any]]                       # dedupes the human_gate slack page on resume
 
 
 
@@ -332,4 +335,7 @@ def initial_state(incident_id: str, raw_signals: Dict[str, Any]) -> AgentState:
         gate_version=os.getenv("GATE_VERSION", "gates-v1"),
         prompt_versions={},
         approval_notified=False,
+
+        investigation_reports=[],
+        investigation_decision=None
     )
