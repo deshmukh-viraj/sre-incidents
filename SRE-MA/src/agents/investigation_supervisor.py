@@ -86,6 +86,8 @@ def synthesize_reports(incident_context: str,reports: List[HypothesisReport]) ->
     if not reports:
         return escalation_decision("No investigation reports were returned.")
 
+    if any(report.status == "blocked" for report in reports):
+        return escalation_decision("Incomplete investigation. Preserved available tool observations")
     observations = {
         observation["evidence_id"]: observation
         for report in reports
