@@ -107,7 +107,7 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
         tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
         llm = _get_llm(temperature=0.1, role="worker")
         agent = create_react_agent(model=llm.bind_tools(tools, parallel_tool_calls=True),
-                                    tools=ToolNode(tools, wrap_tool_call=_checkpoint_budget(task.model_parametrized_name)),)
+                                    tools=ToolNode(tools, wrap_tool_call=_checkpoint_budget(task.max_tool_calls)),)
         for snapshot in agent.stream({"messages": messages}, stream_mode="values", config={"recursion_limit":2 * task.max_tool_calls + 2, "run_name": f"hypothesis-worker-{task.task_id}"}):
             messages = snapshot["messages"]
         report = _summarize(messages, task.task_id)
@@ -120,7 +120,7 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
         return HypothesisReport(
             task_id = task.task_id, status="blocked", confidence=0.0,
             conclusion = "investigation incomplete",
-            evidence_gap = [f"worker could not finish ({type(e).__name__})"],
+            evidence_gaps = [f"worker could not finish ({type(e).__name__})"],
             tool_observations = collect_tool_observations(messages, task.task_id)
         )
 
