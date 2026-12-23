@@ -16,6 +16,7 @@ from src.graph.policy import REVERSIBLE_WRITE_TOOLS
 from src.tools.sre_tool import notify_slack
 from src.tools import dispatcher
 from src.tools.prometheus_tool import build_preflight_queries
+from math import isfinite
 
 
 def _preflight_enabled() -> bool:
@@ -127,33 +128,21 @@ def _preflight_validate(state: AgentState, action_plan: list) -> dict:
 
             return force_approval(
                 f"Preflight: {errored}/{len(calls)} query(s) failed; "
-                "premise incompletely validated human approval required"
+                " incompletely validated human approval required"
             )
 
-            ledger_note = {
-                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
-                "from_worker": "remediator",
-                "kind": "note",
-                "content": (
-                    f"Preflight discovery family={discovery.get('family')}; "
-                    f"{len(calls)} query(ies); "
-                    f"premise_still_valida={not healthy_premise}"
-                )
-            }
-            out = {
-                "tool_invocations": calls,
-                "message_ledger": [ledger_note],
-                "budget": {"spent_iterations": 1}
-            }
-            if healthy_premise and action_plan:
-                print("[remediator] pre-flight: premise already healthy -> human approval")
-
-                for action in action_plan:
-                    action["requires_approval"]=True
-                out["requires_approval"] = True
-                out["action_plan"] = action_plan
-            return out
-
+    if healthy_premise and action_plan:
+        return force_approval("Preflight found healthy metrics. Confirm the plan manually")
+    
+    return {
+        "tool_invocations": calls,
+        "message_ledger": [{"timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+        "from_worker": "remediator",
+        "kind": "note",
+        "content": (f"Preflight family={discovery.get('family')}, checks={len(calls)}")}],
+        "budget": {"spent_iterations": 1}
+    }
+                
 
 def _maybe_preflight(state: AgentState, action_plan: list, needs_approval: bool) -> dict:
     """run the bounded pre-flight mini-loop on NOVEL paths only

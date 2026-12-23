@@ -1,7 +1,7 @@
 """Reusable, bounded worker for investigating one SRE hypothesis"""
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from langgraph.prebuilt import create_react_agent
+from langgraph.prebuilt import create_react_agent, ToolNode
 
 from src.agents.utils import _get_llm
 from src.agents.investigation_schemas import HypothesisReport, HypothesisTask
@@ -79,12 +79,11 @@ def _checkpoint_budget(limit):
 def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> HypothesisReport:
     """Investigate one bounded hypothesis and return a structured report"""
     
+    tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
     llm = _get_llm(temperature=0.1, role="worker")
-    bounded_tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
-
     agent = create_react_agent(
-        model=llm.bind_tools(bounded_tools, parallel_tool_calls=True),
-        tools=bounded_tools,
+        model=llm.bind_tools(tools, parallel_tool_calls=True),
+        tools = ToolNode(tools, wrap_tool_call=_checkpoint_budget(task.max_tool_calls))
     )
 
     task_context = f"""
@@ -117,7 +116,7 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
         return report
     
     except Exception as e:
-        logger.warning("worker %s blocked (%s)", task.task_id, type(e).__name__)
+        logger.warning("worker %s blocked (%s) missing=%s", task.task_id, type(e).__name__, e.name if isinstance(e, NameError) else "-",)
         return HypothesisReport(
             task_id = task.task_id, status="blocked", confidence=0.0,
             conclusion = "investigation incomplete",
@@ -131,7 +130,7 @@ def _summarize(messages, task_id):
     transcript = "\n\n".join(f"{m.type}: {m.content}" for m in messages if m.type in ("ai", "tool"))
 
     report_llm = _get_llm(temperature=0.0, role="worker").with_structured_output(HypothesisReport)
-    report = report_llm.invoke([
+    return report_llm.invoke([
         SystemMessage(content=(
             "Convert the investigation transcript into a structured HypothesisReport. "
             "Use only evidence present in the transcript. "
