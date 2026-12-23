@@ -79,7 +79,7 @@ investigation_graph = build_investigation_graph()
 def investigate(incident_context: str)-> List[HypothesisReport]:
     result = investigation_graph.invoke({"incident_context": incident_context, "reports": []}, 
     config={
-        "max_concurrency": 2,
+        "max_concurrency": MAX_WORKERS,
         "recursion_limit": 10,
         "run_name": "parallel-investigation"
     })
