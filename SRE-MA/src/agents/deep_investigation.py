@@ -25,6 +25,7 @@ from src.graph.routing import (
 )
 from src.graph.investigation_graph import investigate
 from src.agents.investigation_supervisor import synthesize_reports, escalation_decision
+from src.llm.gateway import investigation_budget
 
 logger = logging.getLogger(__name__)
 
@@ -583,8 +584,9 @@ def deep_investigation_node(state)-> dict:
     reports = []
     try:
         context = build_incident_context(state)
-        reports = investigate(context)
-        decision = synthesize_reports(incident_context=context, reports=reports)
+        with investigation_budget():
+            reports = investigate(context)
+            decision = synthesize_reports(incident_context=context, reports=reports)
 
         logger.info("Investigation completed: incident=%s, workers=%d, decision=%s", incident_id, len(reports), decision.status),
     
