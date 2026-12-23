@@ -10,7 +10,7 @@ import urllib.parse
 import json, re
 from typing import Dict, List, Optional, Tuple
 
-from src.tools.backends.base import BackendConfig, MetricsBackend, bounded_get, clip
+from src.tools.backends.base import BackendConfig, MetricsBackend, bounded_get, clip, BackendError, bounded_post_json
 
 # standard promql templates for the fintech simulator (keyed by service and window)
 METRIC_TEMPLATES = {
@@ -291,7 +291,7 @@ class PrometheusBackend(MetricsBackend):
 
         try:
             payload = bounded_get(url, self.cfg)
-        except Execution as e:
+        except BackendError as e:
             return {"status": "backend_unavailable", "error": str(e), "samples": [],}
 
         if payload.get("status") != "success":
@@ -350,7 +350,7 @@ class PrometheusBackend(MetricsBackend):
         }
 
         for capability, method in optional_methods.items():
-            if callable(getattr(self, method_name, None)):
+            if callable(getattr(self, method, None)):
                 capabilities.append(capability)
         
         return capabilities
