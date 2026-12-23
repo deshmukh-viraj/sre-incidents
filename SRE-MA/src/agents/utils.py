@@ -9,15 +9,11 @@ from langchain_openai import ChatOpenAI
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 from pydantic import BaseModel, Field
 from openai import AuthenticationError as OpenAIAuthError
-from langchain_core.rate_limiters import InMemoryRateLimiter
-
+from src.llm.models import routed_llm as _routed_llm
 load_dotenv()
 
 INPUT_RATE_PER_1K = 0.0005
 OUTPUT_RATE_PER_1K = 0.0015
-
-OPENROUTER_RPM = int(os.getenv("OPENROUTER_RPM", "15"))
-OPENROUTER_RATE_LIMITER = InMemoryRateLimiter(requests_per_second=OPENROUTER_RPM / 60, check_every_n_seconds=0.1, max_bucket_size=1)
 
 
 def calculate_cost(input_tokens: int, output_tokens: int, model_name: str = None) -> float:
@@ -61,31 +57,12 @@ def _create_llm(model_name: str, temperature: float, api_key: str, base_url: str
         return ChatGroq(model=model_name, temperature=temperature, api_key=api_key, max_retries=0)
     elif is_nvidia:
         return ChatNVIDIA(model=model_name, temperature=temperature, api_key=api_key, base_url=base_url)
-    return ChatOpenAI(model=model_name, temperature=temperature, max_retries=0, api_key=api_key, base_url=base_url, rate_limiters=OPENROUTER_RATE_LIMITER)
+    return ChatOpenAI(model=model_name, temperature=temperature, max_retries=0, api_key=api_key, base_url=base_url)
 
-def _routed_llm(role: str, temperature: float):
-    if role == "primary":
-        key = os.getenv("CODECRAFT_API_KEY")
-        model = os.getenv("LLM_MODEL_CC")
-        #max_tok = int(os.getenv("CC_MAX_TOKENS", "8195"))
-        url = os.getenv("base_url")
-    
-    elif role in ("worker", "communicator"):
-        url = os.getenv("OPENROUTER_API_BASE")
-        key = os.getenv("OPENROUTER_API_KEY")
-        model = os.getenv("LLM_MODEL_OPENROUTER")
-        #max_tok = int(os.getenv("OPENROUTER_MAX_TOKENS", "8135"))
-    
-    else:
-        raise ValueError("unknown LLM roles: {role}")
-    
-    if not key or not model:
-        raise ValueError(f"LLM role {role} requires {key} and {model}")
-
-    return ChatOpenAI(model=model, api_key=key, base_url=url, rate_limiter=OPENROUTER_RATE_LIMITER)
-    
 
 def _get_llm(temperature: float = 0.1, *, role: str = "primary"):
+    """build a role-specific client. all clients share the process gateway"""
+    
     # primary_model = os.getenv("LLM_MODEL_OPENROUTER", "nvidia/nemotron-3-ultra-550b-a55b:free")
     # openrouter_key = os.getenv("OPENROUTER_API_KEY")
     # openrouter_base = os.getenv("OPENAI_API_BASE")
