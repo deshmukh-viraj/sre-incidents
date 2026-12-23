@@ -1,6 +1,6 @@
 """Reusable, bounded worker for investigating one SRE hypothesis"""
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.prebuilt import create_react_agent
 
 from src.agents.utils import _get_llm
@@ -8,7 +8,9 @@ from src.agents.investigation_schemas import HypothesisReport, HypothesisTask
 from src.tools.agent_tool import INVESTIGATION_TOOLS, reset_investigation_cache, restore_investigation_cache
 from threading import Lock
 from langchain_core.tools import StructuredTool
+import logging
 
+logger = logging.getLogger(__name__)
 
 WORKER_PROMPT = """
 You are a specialist SRE hypothesis investigator.
@@ -57,6 +59,23 @@ def build_bounded_tools(tools, max_tool_calls: int):
     return [wrap_tool(tool) for tool in tools]
 
 
+def _checkpoint_budget(limit):
+    """
+    Account for earlier rounds and the position within a parallel batch.
+    the in process lock in build_bounded_tools is fresh after a restart.
+    the parent checkpointer restores messages, so the budget survice replay
+    """
+    def guard(request, execute):
+        hist = request.state["messages"]
+        prev = sum(m.type == "tool" for m in hist)
+        batch = [call["id"] for call in hist[-1].tool_calls]
+        call_id = request.tool_call["id"]
+        if batch.count(call_id) != 1 or prev + batch.index(call_id) >= limit:
+            return ToolMessage(content="Tool budget exhausted or duplicate call ID", tool_call_id=call_id, status="error")
+        return execute(request)
+    return guard
+    
+
 def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> HypothesisReport:
     """Investigate one bounded hypothesis and return a structured report"""
     
@@ -84,19 +103,32 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
     Investigate this task now. Do not investigate unrelated hypothesis.
     """
 
-    result = agent.invoke({
-        "messages": [SystemMessage(content=WORKER_PROMPT), HumanMessage(content=task_context),]
-    },
-    config = {
-        "recursion_limit": 2 * task.max_tool_calls + 2,
-        "run_name": f"hypothesis-worker-{task.task_id}"
-    }
-    )
- 
-    messages = result.get("messages", [])
+    messages = [SystemMessage(content=WORKER_PROMPT), HumanMessage(content=task_context)]
+    try:
+        tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
+        llm = _get_llm(temperature=0.1, role="worker")
+        agent = create_react_agent(model=llm.bind_tools(tools, parallel_tool_calls=True),
+                                    tools=ToolNode(tools, wrap_tool_call=_checkpoint_budget(task.model_parametrized_name)),)
+        for snapshot in agent.stream({"messages": messages}, stream_mode="values", config={"recursion_limit":2 * task.max_tool_calls + 2, "run_name": f"hypothesis-worker-{task.task_id}"}):
+            messages = snapshot["messages"]
+        report = _summarize(messages, task.task_id)
+        report.task_id = task.task_id
+        report.tool_observations = collect_tool_observations(messages, task.task_id)
+        return report
+    
+    except Exception as e:
+        logger.warning("worker %s blocked (%s)", task.task_id, type(e).__name__)
+        return HypothesisReport(
+            task_id = task.task_id, status="blocked", confidence=0.0,
+            conclusion = "investigation incomplete",
+            evidence_gap = [f"worker could not finish ({type(e).__name__})"],
+            tool_observations = collect_tool_observations(messages, task.task_id)
+        )
 
+
+def _summarize(messages, task_id):
     #keep tehe complete tool observation to the report synthesizer
-    transcript = "\n\n".join(f"{message.type}: {str(message.content)}" for message in messages if message.type in ("ai", "tool"))
+    transcript = "\n\n".join(f"{m.type}: {m.content}" for m in messages if m.type in ("ai", "tool"))
 
     report_llm = _get_llm(temperature=0.0, role="worker").with_structured_output(HypothesisReport)
     report = report_llm.invoke([
@@ -106,14 +138,11 @@ def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> 
             "Do not invent EvidenceRecord values. "
             "If the evidence is insufficient, use status='inconclusive'.."
             "If required sources or tools were unavailable, use status='blocked' where appropriate."
-            f"The task_id must be exactly '{task.task_id}'."
+            f"The task_id must be exactly '{task_id}'."
         )),
         HumanMessage(content=transcript)
     ])
 
-    report.task_id = task.task_id
-    report.tool_observations = collect_tool_observations(messages, task.task_id)
-    return report
 
 def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "")-> HypothesisReport:
     token = reset_investigation_cache()
@@ -121,6 +150,7 @@ def run_hypothesis_worker(task: HypothesisTask, incident_context: str = "")-> Hy
         return _run_hypothesis_worker(task, incident_context)
     finally:
         restore_investigation_cache(token)
+
 
 def collect_tool_observations(messages, task_id):
     """Preserve actual tool calls and their returned results"""
