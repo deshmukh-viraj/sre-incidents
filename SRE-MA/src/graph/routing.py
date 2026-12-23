@@ -334,77 +334,6 @@ def deterministic_diagnosis(state: AgentState) -> dict:
             "diagnosis_mode":"deterministic",
         }, state)
 
-    # #no runbook label in alert or runbook label present but confirming signals not strong enough
-    # #pattern match freely against all signals
-
-    # #circuit breaker
-    # if cb_state is not None and cb_state > CIRCUIT_BREAKER_OPEN:
-    #     return _apply_residual_check({
-    #         "hypothesis": "Circuit breaker OPEN- downstream service failing",
-    #         "evidence": [f"circuit_breaker_state={cb_state:.1f}"],
-    #         "confidence": 0.92,
-    #         "alternative": "Deployment caused downstream 500s",
-    #         "supporting_runbook": runbook_id or "RB-002",
-    #     }, state)
-    
-    # #db pool
-    # if (db_pool is not None and db_pool >= DB_POOL_WARNING) or hikaripoolerr:
-    #     return _apply_residual_check({
-    #         "hypothesis": "Database connection pool exhastion",
-    #         "evidence": [
-    #             f"db_pool={db_pool:.2f}" if db_pool else "",
-    #             f"hikaripoolerr={hikaripoolerr}",
-                
-    #         ],
-    #         "confidence": 0.90,
-    #         "alternative": "Traffic burst exceeding pool capacity",
-    #         "supporting_runbook": runbook_id or "RB-004"
-    #     }, state)
-    
-    # #throttle rate - card rails
-    # if throttle_rate is not None and throttle_rate >= THROTTLE_RATE_HIGH:
-    #     return _apply_residual_check({
-    #         "hypothesis": "Card rails throttling causing payment latency spike",
-    #         "evidence": [f"throttle_rate={throttle_rate:.3f}"],
-    #         "confidence": 0.88,
-    #         "alternative": "Recent deployment regression",
-    #         "supporting_runbook": runbook_id or "RB-001",
-    #     }, state)
-    
-    # #p99 alone -high letency without clear cause
-    # if p99 is not None and p99 > P99_LATENCY_CRITICAL:
-    #     return _apply_residual_check({
-    #         "hypothesis": "Severe latency spike - cause unclear from metrics alone",
-    #         "evidence": [f"p99={p99:.3f}s  (critical threshold={P99_LATENCY_CRITICAL})"],
-    #         "confidence": 0.65,
-    #         "alternative": "Multiple possible causes",
-    #         "supporting_runbook": runbook_id or "RB-001",
-    #     }, state)
-    
-    # #security
-    # if auth_failures >= 50 and bulk_export:
-    #     return _apply_residual_check({
-    #         "hypothesis": "Data exfiltration - credential stuffing with bulk export",
-    #         "evidence": [
-    #             f"auth_failures={auth_failures}",
-    #             f"bulk_export={bulk_export}",
-    #         ],
-    #         "confidence": 0.85,
-    #         "alternative": "Legitimate audit tool activity",
-    #         "supporting_runbook": runbook_id or "RB-003",
-    #     }, state)
-
-    # #fraud model
-    # if decline_rate is not None and decline_rate >= DECLINE_RATE_HIGH:
-    #     return _apply_residual_check({
-    #         "hypothesis": "Fraud model degradation - false positive decpline",
-    #         "evidence": [f"decline_rate={decline_rate:.3f}"],
-    #         "confidence": 0.82,
-    #         "alternative": "Genuine fraud spike",
-    #         "supporting_runbook": runbook_id or "RB-006",
-    #     }, state)
-
-    #nothing matched
     return None
 
 
@@ -494,6 +423,8 @@ def route_after_verification(
 def route_after_investigation(state) -> Literal["critic", "llm_diagnoser", "verifier", "escalate"]:
     """harness failure (diagnosis_mode == 'pending_llm') degrades to the legacy one-shot diagnoser"""
     #budget-exhausted before more LLM work -> escalate
+    if (state.get("investigation_decision") or {}).get("status") == "escalate":
+        return "escalate"
     if state.get("budget_exhausted"):
         print("[router] budget exhausted -> escalate")
         return "escalate"
