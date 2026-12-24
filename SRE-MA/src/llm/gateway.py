@@ -50,35 +50,55 @@ def _seconds(raw):
     
     return value if math.isfinite(value) and value > 0 else 0.0
 
-def retry_floor(exc):
+KNOWN_LIMIT_SOURCES = frozenset({
+    "upstream_provider_shared_pool", "openrouter_free_tier_per_minute",
+    "openrouter_guardrail_rate_limit", "openrouter_in_flight_budget",
+    "openrouter_key_limit", "openrouter_credits",
+})
+
+def _retry_decision(exc):
     """return a minimum delay in seconds, or nonoe for a permanent failure"""
     if isinstance(exc, APIConnectionError):
-        return 0.0
-    if not isinstance(exc, APIStatusError) or exc.status_code not in {408,429,500,502,503,504}:
-        return None
+        return 0.0, "connection"
+    if not isinstance(exc, APIStatusError):
+        return None, "unknown"
     
     body = exc.body if isinstance(exc.body, dict) else {}
     error = body.get("error", body)
     error = error if isinstance(error, dict) else {}
     meta = error.get("metadata")
     meta = meta if isinstance(meta, dict) else {}
-    if any(str(code) in PERMANENT_ERRORS for code in (error.get("code"), meta.get("limit_source"), meta.get("provider_error_code"))):
-        return None
+    raw = meta.get("limit_source")
+    source = raw if isinstance(raw, str) and raw in KNOWN_LIMIT_SOURCES else "unknown"
+    codes = (error.get("code"), error.get("type"), raw, meta.get("provider_error_code"))
     
-    headers = exc.response.headers
-    if headers.get("x-should-retry", "").lower() == "false":
-        return None
+    if any(str(code) in PERMANENT_ERRORS for code in codes):
+        return None, "quota_exhausted"
+    
+    if exc.status_code not in {408, 429, 500,502,503,504}:
+        return None, source
+    
     nested = meta.get("headers")
-    nested = nested if isinstance(nested, dict) else {}
-    delay = max(_seconds(headers.get("retry-after")),
-                _seconds(headers.get("retry-after-ms")) / 1000,
-                _seconds(meta.get("retry_after_seconds")),
-                _seconds(nested.get("Retry-After")), _seconds(nested.get("retry-after")))
-        
+    nested = {str(k).lower(): v for k, v in nested.items()} if isinstance(nested, dict) else {}
+    headers = (exc.reponse.headers, nested) 
+    delay = _seconds(meta.get("retry_after_seconds"))
+    for h in headers:
+        if str(h.get("x-should-retry", "")).strip().lower() == "false":
+            return None, source
+        delay = max(delay, _seconds(h.get("retry-after")), _seconds(h.get("retry-after-ms")) / 1000)
+    
     if not delay and exc.status_code == 429:
-        reset = _seconds(headers.get("x-ratelimit-reset"))
-        delay = max(0.0, reset / 1000 - time()) if reset > 1e12 else (max(0.0, reset - time()) if reset > 1e9 else reset)
-    return delay
+        for h in headers:
+            reset = _seconds(h.get("x-ratelimit-reset"))
+            if reset > 1e12:
+                reset /= 1000
+
+            delay = max(delay, reset - time() if reset > 1e9 else reset)
+    return delay, source
+
+def retry_floor(exc):
+    """keep the existing numeric interface for callers and tests"""
+    return _retry_decision(exc)[0]
 
 #recording provider capacity and waiting callers
 @dataclass
@@ -171,11 +191,14 @@ class Gateway:
             if probe:
                 pool.probing = False
             if floor is not None:
-                pool.failures = min(6, pool.failures + 1)
+                if probe or pool.failures == 0:
+                    pool.failures = min(6, pool.failures + 1)
                 backoff = min(32, max(floor, 1) * 2 ** (pool.failures - 1))
                 delay = max(floor, backoff) + uniform(0.05, 0.5)
-                pool.reopen = max(pool.reopen, monotonic() + delay)
-                log.warning("llm cooldown provider=%s delay_s=%.2f", name, delay)
+                now = monotonic()
+                pool.reopen = max(pool.reopen, now + delay)
+                log.warning("llm cooldown provider=%s delay_s=%.2f", name, pool.reopen - now)
+
             elif probe and succeeded and pool.reopen <= monotonic():
                 pool.failures = 0
                 pool.reopen = 0
@@ -202,7 +225,10 @@ class Gateway:
                 log.info("llm usage provider=%s role=%s tokens=%s", name, role, usage.get("total_tokens"))
                 return result
             except (APIConnectionError, APIStatusError) as ex:
-                floor = retry_floor(ex)
+                floor , source = _retry_decision(ex)
+                log.warning("llm rejected provider=%s role=%s status=%s source=%s attempt=%s fallback=%s", 
+                name, role, getattr(ex, "status_code", "connection"), source, attempt, name != routes[0], floor is not None, floor)
+                
                 if floor is None:
                     raise
                 log.warning("llm transient provider=%s role=%s status=%s attempt=%d", name, role, getattr(ex, "status_code", "connection"), attempt)
