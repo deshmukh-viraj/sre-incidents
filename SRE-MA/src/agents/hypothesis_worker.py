@@ -79,13 +79,6 @@ def _checkpoint_budget(limit):
 def _run_hypothesis_worker(task: HypothesisTask, incident_context: str = "") -> HypothesisReport:
     """Investigate one bounded hypothesis and return a structured report"""
     
-    tools = build_bounded_tools(INVESTIGATION_TOOLS, task.max_tool_calls)
-    llm = _get_llm(temperature=0.1, role="worker")
-    agent = create_react_agent(
-        model=llm.bind_tools(tools, parallel_tool_calls=True),
-        tools = ToolNode(tools, wrap_tool_call=_checkpoint_budget(task.max_tool_calls))
-    )
-
     task_context = f"""
     INVESTIGATION TASK:
     {task.model_dump_json(indent=2)}

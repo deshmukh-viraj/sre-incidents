@@ -132,7 +132,7 @@ def verifier_node(state: AgentState) -> dict:
                  labels=guidance)),
              HumanMessage(content=f"CLAIM: {claim}\n\nEVIDENCE SO FAR:\n{evidence or 'none'}")])
         usage = ((getattr(raw, "usage_metadata", None)
-                  or (getattr(raw, "response_metadata", {}) or {}).get("token_usage", {})) if raw else {})
+                  or (getattr(raw, "response_metadata", {}) or {}).get("token_usage") or {}) if raw else {})
         spent_in += usage.get("input_tokens", 0)
         spent_out += usage.get("output_tokens", 0)
 
